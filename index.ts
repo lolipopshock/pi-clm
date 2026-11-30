@@ -3,6 +3,7 @@ import { budgetPolicyFromEnv, estimateFactorFromEnv } from "./src/budget.ts";
 import { compactPromptFromEnv } from "./src/compact.ts";
 import { flopsConfigFromEnv } from "./src/flops.ts";
 import liveContextExtension from "./src/index.ts";
+import { statsConfigFromEnv } from "./src/stats.ts";
 import { observationCapFromEnv } from "./src/observation.ts";
 import { overflowGuardFromEnv } from "./src/overflow.ts";
 import { steeringPathFromEnv } from "./src/steering.ts";
@@ -36,6 +37,11 @@ import { steeringPathFromEnv } from "./src/steering.ts";
  *   "off") or explicit constants, and the headline source ("auto": server cached tokens when
  *   reported, else prefix match; "server"; "prefix"); recorded in session entries, never sent
  *   to the model.
+ * - PI_CLM_STATS / PI_CLM_STATS_FILE / PI_CLM_STATS_STEPS — trajectory stats file: "on"
+ *   (default) writes `<session file without extension>.clm-stats.json` after every measured
+ *   request, counted compaction, agent_end and session_shutdown; "off" disables;
+ *   PI_CLM_STATS_FILE sets the exact path; PI_CLM_STATS_STEPS=off omits the per-step columns.
+ *   Needs FLOPs accounting (not written with PI_CLM_FLOPS_MODEL=off); never sent to the model.
  */
 function flagFromEnv(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
 	const raw = env[name]?.trim().toLowerCase();
@@ -61,6 +67,7 @@ export default function clmExtension(pi: ExtensionAPI): void {
 		sizeTrailer: flagFromEnv("PI_CLM_SIZE_TRAILER"),
 		compactPromptPath: compactPromptFromEnv(),
 		flops: flopsConfigFromEnv(),
+		stats: statsConfigFromEnv(),
 		banner: { enabled: true },
 	});
 }

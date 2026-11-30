@@ -58,8 +58,10 @@ import {
 	PrefixReuseMeter,
 	resolveFlopsConstants,
 	type FlopsConfig,
+	type FlopsSummaryRecord,
 	type ResponseUsage,
 } from "./flops.ts";
+import { statsFilePath, TrajectoryStats, writeFileAtomic, type AnnotatedFlopsRecord, type StatsConfig } from "./stats.ts";
 import { classifyMirrorToolCall } from "./mirror-guard.ts";
 import { capObservations, resolveObservationCap, type ObservationCapPolicy } from "./observation.ts";
 import {
@@ -252,6 +254,12 @@ export interface LiveContextExtensionOptions {
 	 * Accounting only; it never changes a request.
 	 */
 	flops?: Partial<FlopsConfig>;
+	/**
+	 * Trajectory stats file (`src/stats.ts`), built on the FLOPs meter (nothing is written when
+	 * `flops.model` is `off`). Off unless given, so hosts and tests never write it by accident;
+	 * the package entry passes `statsConfigFromEnv()`, which is on by default. Accounting only.
+	 */
+	stats?: Partial<StatsConfig>;
 }
 
 export default function liveContextExtension(pi: ExtensionAPI, options: LiveContextExtensionOptions = {}): void {
@@ -278,6 +286,11 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	const continuitySize = new ContinuitySizeTracker();
 	const flopsConfig: FlopsConfig = { ...DEFAULT_FLOPS_CONFIG, ...(options.flops ?? {}) };
 	const flopsMeter = flopsConfig.model === "off" ? undefined : new PrefixReuseMeter(flopsConfig.source);
+	const stats = flopsMeter && options.stats && options.stats.enabled !== false
+		? new TrajectoryStats({ steps: options.stats.steps !== false })
+		: undefined;
+	/** A failed stats write is reported once per session; the run goes on. */
+	let statsWriteWarned = false;
 	let budgetPolicy = resolveBudgetPolicy(options.budget);
 	let observationCap = resolveObservationCap(options.observationCap);
 	let overflowGuard = resolveOverflowGuard(options.overflow);
@@ -734,12 +747,59 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		lastBudgetReading = undefined;
 		projectionReplaced = false;
 		calibrator.reset();
-		flopsMeter?.restore(
-			branch.flatMap((entry) =>
-				entry.type === "custom" && entry.customType === PREFIX_REUSE_FLOPS_ENTRY && isFlopsRequestRecord(entry.data) ? [entry.data] : [],
-			),
+		const flopsRecords = branch.flatMap((entry) =>
+			entry.type === "custom" && entry.customType === PREFIX_REUSE_FLOPS_ENTRY && isFlopsRequestRecord(entry.data) ? [entry.data as AnnotatedFlopsRecord] : [],
 		);
+		flopsMeter?.restore(flopsRecords);
+		const summaries = branch.flatMap((entry) =>
+			entry.type === "custom" && entry.customType === PREFIX_REUSE_FLOPS_SUMMARY_ENTRY && entry.data && typeof entry.data === "object" ? [entry.data as Partial<FlopsSummaryRecord>] : [],
+		);
+		// Unmeasured responses are not in the per-request records: continue from the last summary.
+		const lastUnmeasured = summaries.at(-1)?.unmeasuredResponses;
+		if (flopsMeter && typeof lastUnmeasured === "number" && Number.isFinite(lastUnmeasured)) flopsMeter.unmeasuredResponses = lastUnmeasured;
+		stats?.restore({ records: flopsRecords, states: reconstructLiveContextHistory(branch), summaryCount: summaries.length });
 		updateStatus(ctx);
+	}
+
+	/** Provider and model id as the extension knows them: `provider/id`, or the id alone. */
+	function modelLabel(ctx: ExtensionContext): string | undefined {
+		const model = ctx.model as { id?: string; provider?: string } | undefined;
+		if (!model?.id) return undefined;
+		return model.provider ? `${model.provider}/${model.id}` : model.id;
+	}
+
+	/**
+	 * Rewrite the trajectory stats file (src/stats.ts) from the meter. Never throws: a failed
+	 * write is reported once per session and the run continues.
+	 */
+	function writeStats(ctx: ExtensionContext): void {
+		if (!stats || !flopsMeter) return;
+		const meter = { totals: flopsMeter.totals, constants: flopsMeter.lastConstants, unmeasuredResponses: flopsMeter.unmeasuredResponses };
+		if (!stats.hasContent(meter)) return;
+		let path: string | undefined;
+		try {
+			const sessionFile = ctx.sessionManager.getSessionFile?.() ?? undefined;
+			path = statsFilePath({ file: options.stats?.file }, sessionFile);
+			if (!path) return;
+			const window = ctx.model?.contextWindow;
+			const document = stats.document(meter, {
+				sessionId: ctx.sessionManager.getSessionId?.(),
+				sessionFile,
+				model: modelLabel(ctx),
+				budget: editingMode === "clm" ? resolveBudget(budgetPolicy, window)?.budget : undefined,
+				contextWindow: typeof window === "number" && Number.isFinite(window) && window > 0 ? window : undefined,
+			});
+			writeFileAtomic(path, `${JSON.stringify(document)}\n`);
+		} catch (error) {
+			if (statsWriteWarned) return;
+			statsWriteWarned = true;
+			const message = error instanceof Error ? error.message : String(error);
+			try {
+				ctx.ui.notify(`pi-clm: trajectory stats file not written${path ? ` (${path})` : ""}: ${message}`, "warning");
+			} catch {
+				// Reporting must not break the run either.
+			}
+		}
 	}
 
 	function queueOutcomeNotice(message: string): void {
@@ -842,6 +902,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		const percent = ctx.getContextUsage?.()?.percent;
 		const tier = pressure.observe(percent);
 		if (tier === undefined || percent === null || percent === undefined) return undefined;
+		stats?.noteReminder(`${tier}%`);
 		return pressureNoticeText(percent, tier, store?.filePath);
 	}
 
@@ -880,6 +941,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		projectionReplaced = false;
 		const tier = budgetTracker.observe(reading, budgetTiers(budgetPolicy, reading.budget, reading.reserve));
 		if (!tier) return undefined;
+		stats?.noteReminder(tier.label);
 		return budgetNoticeText(reading, tier, store?.filePath);
 	}
 
@@ -1345,6 +1407,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				return;
 			case "reset":
 				persist(resetProjectionState(state, "Projection reset by user."));
+				stats?.noteEdit("reset");
 				lifecycleEpoch++;
 				turnBaseline = undefined;
 				currentContextView = undefined;
@@ -1386,6 +1449,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
+		statsWriteWarned = false;
 		pressure.reset();
 		budgetTracker.reset();
 		mirrorMutationSeen = false;
@@ -1474,6 +1538,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		} else {
 			invalidationStreak += 1;
 			persist(resetProjectionState(state, projection.reason));
+			stats?.noteEdit("reset");
 			let notice = `Discarded a stale projection: ${projection.reason}`;
 			if (invalidationStreak >= 2) {
 				notice +=
@@ -1513,6 +1578,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				if (guarded.withheld.length > 0) {
 					effectiveMessages = guarded.messages;
 					pendingOverflowNotice = overflowNoticeText(guarded, limit);
+					stats?.noteGuardWithheld();
 				}
 			}
 		}
@@ -1685,8 +1751,10 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	// Prefix-reuse FLOPs (src/flops.ts): observe each payload as sent and the usage of its
 	// response. Accounting only — these handlers never return a change.
 	if (flopsMeter) {
-		pi.on("before_provider_request", (event) => {
+		pi.on("before_provider_request", (event, ctx) => {
 			flopsMeter.observeRequest(event.payload);
+			// A new run after agent_end/session_shutdown: the file stops saying `final`.
+			if (stats?.requestStarted(Date.now())) writeStats(ctx);
 			return undefined;
 		});
 
@@ -1700,7 +1768,11 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				at: at && !Number.isNaN(at.valueOf()) ? at.toISOString() : undefined,
 				constants: resolveFlopsConstants(flopsConfig, model),
 			});
-			if (record) pi.appendEntry(PREFIX_REUSE_FLOPS_ENTRY, record);
+			const annotation = stats?.responseEnded(record, Date.now());
+			if (record) pi.appendEntry(PREFIX_REUSE_FLOPS_ENTRY, annotation ? { ...record, stats: annotation } : record);
+			// Also after a response without usage (provider error, context-length error, abort), so
+			// `failedRequests` is current when the run is killed right after it.
+			writeStats(ctx);
 			return undefined;
 		});
 
@@ -1716,6 +1788,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				constants: resolveFlopsConstants(flopsConfig, model),
 			});
 			pi.appendEntry(PREFIX_REUSE_FLOPS_ENTRY, record);
+			stats?.compactionCounted(record);
 		});
 
 		pi.on("agent_end", () => {
@@ -1792,6 +1865,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 					at,
 				},
 			});
+			stats?.noteEdit("rejected");
 			queueOutcomeNotice(`Edit rejected: ${rejectionMessage}`);
 			updateStatus(ctx);
 			return;
@@ -1826,6 +1900,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 					at,
 				},
 			});
+			stats?.noteEdit("rejected");
 			queueOutcomeNotice(`Edit rejected: ${rejectionMessage}`);
 			updateStatus(ctx);
 			return;
@@ -1851,6 +1926,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			ctx.ui.notify("Live-context checkpoint persistence failed; previous revision retained.", "error");
 			return;
 		}
+		stats?.noteEdit("applied", { before: beforeTokens, after: afterTokens });
 		const managedContinuity = continuityMessage(ctx, result.messages);
 		const modelEffectiveMessages = withManagedContinuity(result.messages, managedContinuity);
 		currentContextView = {
@@ -1877,6 +1953,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 
 	pi.on("session_compact", async (_event, ctx) => {
 		persist(resetProjectionState(state, "Projection reset after native Pi compaction."));
+		stats?.noteEdit("reset");
 		lifecycleEpoch++;
 		turnBaseline = undefined;
 		currentContextView = undefined;
@@ -1894,4 +1971,18 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		await store?.cleanup().catch(() => undefined);
 		store = undefined;
 	});
+
+	// Trajectory stats file: registered last, so each write sees what the handlers above
+	// recorded for the same event (the compaction's reset, the run's summary entry).
+	if (stats) {
+		pi.on("session_compact", (_event, ctx) => writeStats(ctx));
+		pi.on("agent_end", (_event, ctx) => {
+			stats.agentEnded();
+			writeStats(ctx);
+		});
+		pi.on("session_shutdown", (_event, ctx) => {
+			stats.sessionShutdown();
+			writeStats(ctx);
+		});
+	}
 }

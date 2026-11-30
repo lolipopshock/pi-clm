@@ -53,8 +53,11 @@ prefills only the rest, so an edit in the middle of the context costs a re-prefi
 everything after it. The reused part comes from the server's cache-hit count when it reports
 one, and from pi-clm's own prefix match otherwise; both are recorded. Each request is recorded in the session (`pi-clm-flops` entries, also
 printed by `--mode json`), each run ends with a `pi-clm-flops-summary` entry, and
-`/clm status` and the overview show the running total. This is bookkeeping only; nothing
-is sent to the model. See [configuration.md](configuration.md#prefix-reuse-flops).
+`/clm status` and the overview show the running total. A small JSON file next to the session
+file (`<session>.clm-stats.json`) holds the same cost figures with token counts and the peak
+context size, rewritten after every request so it is current even when a run is cut short
+([configuration.md](configuration.md#trajectory-stats-file)). This is bookkeeping only;
+nothing is sent to the model. See [configuration.md](configuration.md#prefix-reuse-flops).
 
 ## The panel
 

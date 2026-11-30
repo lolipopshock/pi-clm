@@ -347,6 +347,20 @@ request hooks; `session_compact` carries its usage, which is added to the totals
 `kind: "compaction"` record (reused prefix 0 for the prefix match, the reported cache hits for
 the server source) and kept apart in `totals.compaction`.
 
+## 7f. Trajectory stats file
+
+`src/stats.ts`. `TrajectoryStats` keeps what the FLOPs meter does not: per-step columns
+derived from the meter's `pi-clm-flops` records, peaks, latency, and counters fed at the
+point where each event happens (accepted and rejected edits in `turn_end`, resets where a
+reset state is persisted, reminders where a budget or pressure tier fires, overflow-guard
+withholdings in the `context` hook). `document()` reads every total from the meter, so the
+file's headline equals the summary entry and the step columns sum to the meter's totals.
+Latency, send time, reminders and withholdings are stored as an optional `stats` field on
+the next measured `pi-clm-flops` record; `restore` rebuilds the document from those records
+and the `live-context-state` entries on resume and `/tree`. The write handlers are registered
+last, so each write sees what the other handlers recorded for the same event; the file is
+written atomically (temporary file and rename) and a failure is reported once and ignored.
+
 ## 8. Panel
 
 `/clm` (`src/viewer.ts`, `src/timeline.ts`) opens the panel; it never enters model
@@ -435,6 +449,7 @@ src/policy.ts                conservative-mode protection and pressure tiers
 src/budget.ts                CLM budget, tiers, notice text
 src/usage.ts                 prompt-only provider usage shared by calibration and timeline
 src/flops.ts                 prefix-reuse FLOPs accounting per request and per run
+src/stats.ts                 trajectory stats file built on the FLOPs meter
 src/observation.ts           per-tool-result cap in the effective context
 src/overflow.ts              overflow guard: withhold the oldest tool results above the limit
 src/steering.ts              steering document loading and prompt section
