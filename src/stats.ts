@@ -344,7 +344,12 @@ export class TrajectoryStats {
 		this.endReason = "agent_end";
 	}
 
+	/**
+	 * The session closed. A run that already ended keeps `agent_end`, so the reason tells a
+	 * finished run from one the session closed on (every one-shot run ends with both events).
+	 */
 	sessionShutdown(): void {
+		if (this.final) return;
 		this.final = true;
 		this.endReason = "session_shutdown";
 	}

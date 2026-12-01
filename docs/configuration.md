@@ -177,7 +177,7 @@ applicable, never zero.
 |-------|---------|
 | `schemaVersion` | `1` |
 | `final` | `true` after `agent_end` or `session_shutdown`, until the next request starts |
-| `endReason` | `"agent_end"`, `"session_shutdown"`, or `null` while a run is in progress |
+| `endReason` | `"agent_end"` when the agent run ended (kept when the session then closes); `"session_shutdown"` when the session closed on a run that had not ended; `null` while a run is in progress or after the process was killed |
 | `agentRuns` | completed agent runs (`agent_end`) in this session |
 | `sessionId`, `sessionFile` | Pi's session id and session file path (`null` without one) |
 | `model` | `provider/id` of the current model, or the id alone |

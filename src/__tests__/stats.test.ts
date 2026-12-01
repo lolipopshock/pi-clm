@@ -191,7 +191,10 @@ describe("trajectory stats", () => {
 		run.stats.agentEnded();
 		run.stats.sessionShutdown();
 		const document = run.stats.document(run.snapshot(), {}, NOW);
-		assert.deepEqual([document.final, document.endReason, document.agentRuns], [true, "session_shutdown", 2]);
+		assert.deepEqual([document.final, document.endReason, document.agentRuns], [true, "agent_end", 2], "a finished run keeps agent_end when the session closes");
+		assert.equal(run.stats.requestStarted(T0 + 199_000), true);
+		run.stats.sessionShutdown();
+		assert.deepEqual([run.stats.final, run.stats.endReason, run.stats.agentRuns], [true, "session_shutdown", 2], "the session closed on a run in progress");
 	});
 
 	test("failed requests come from the meter's unmeasured responses; pending events carry to the next measured request", () => {

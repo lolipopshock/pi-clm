@@ -2040,7 +2040,7 @@ describe("pi-clm entry point", () => {
 		}
 		try {
 			const closed = readStats();
-			assert.deepEqual([closed.final, closed.endReason], [true, "session_shutdown"]);
+			assert.deepEqual([closed.final, closed.endReason], [true, "agent_end"], "closing the session after a finished run keeps agent_end");
 			assert.ok(states.length >= 7);
 			assert.deepEqual((await readdir(dirname(statsPath))).sort(), ["2026-01-01T00-00-00-000Z_abc.clm-stats.json"], "no temporary files left");
 		} finally {
@@ -2073,7 +2073,7 @@ describe("pi-clm entry point", () => {
 			// Default: next to the session file, `.jsonl` replaced by `.clm-stats.json`.
 			await run({ PI_CLM_FLOPS_MODEL: "27b" }, join(directory, "a", "s1.jsonl"));
 			const defaultFile = JSON.parse(readFileSync(join(directory, "a", "s1.clm-stats.json"), "utf8"));
-			assert.deepEqual([defaultFile.final, defaultFile.endReason, defaultFile.model], [true, "session_shutdown", "some-model"]);
+			assert.deepEqual([defaultFile.final, defaultFile.endReason, defaultFile.model], [true, "agent_end", "some-model"]);
 			assert.ok(defaultFile.cost.flops > 0);
 			// An unknown model: written, FLOPs null.
 			await run({}, join(directory, "u", "s.jsonl"));
