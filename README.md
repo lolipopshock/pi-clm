@@ -41,6 +41,7 @@ zooms the chart, `Enter` opens the selection, `q` closes.
 
 - [How it works](docs/how-it-works.md) — the mirror, what runs without the model, the panel, safety.
 - [Configuration](docs/configuration.md) — budget, reserve, reminders, guard, steering and the other settings.
+- [RL training](docs/rl-training.md) — rollout cost from the stats file and the success-gated efficiency advantage.
 - [Architecture](docs/architecture.md) — the system as implemented, design notes, known limitations.
 - [Development](docs/development.md) — setup, checks, releasing.
 
