@@ -126,70 +126,48 @@ rollout succeeded, which are the groups with the most successful rollouts to ran
 This is a recommendation for new runs, not a result: the two normalisations have not been
 compared in a controlled experiment here.
 
-## 4. Reference code
+## 4. Script
 
-Python, standard library only. `rewards` come from your grader, in the same order as the
-stats files of the group.
+[`scripts/rl_advantage.py`](../scripts/rl_advantage.py) computes all of the above. Python,
+standard library only.
 
-```python
-import json
+Write one line per rollout into a manifest; rollouts with the same `group` are the rollouts
+of one prompt, and `reward` comes from your grader:
 
-
-def rollout_cost(stats_path):
-    """(prefix-reuse FLOPs, finished cleanly) of one rollout, from its stats file."""
-    with open(stats_path) as f:
-        s = json.load(f)
-    flops = s["cost"]["flopsPrefixMatch"]
-    clean = s["final"] is True and s["endReason"] == "agent_end" and flops is not None
-    return flops, clean
-
-
-def group_advantages(rewards, flops, clean, solved=lambda r: r >= 1.0):
-    """Outcome and efficiency terms for the rollouts of one prompt.
-
-    The outcome term is centred on the group mean and not divided by the group's
-    standard deviation. The efficiency term is zero for rollouts that failed or did not
-    finish cleanly, and for the whole group when fewer than two rollouts qualify.
-    """
-    n = len(rewards)
-    mean_reward = sum(rewards) / n
-    a_out = [r - mean_reward for r in rewards]
-    a_eff = [0.0] * n
-    good = [i for i in range(n) if solved(rewards[i]) and clean[i]]
-    if len(good) >= 2:
-        mean_cost = sum(flops[i] for i in good) / len(good)
-        for i in good:
-            a_eff[i] = max(-1.0, min(1.0, (mean_cost - flops[i]) / mean_cost))
-    return a_out, a_eff
-
-
-def context_management_turns(session_path):
-    """One flag per assistant message of the session, in order: True when every tool
-    call of that message writes or edits the mirror."""
-    flags = []
-    with open(session_path) as f:
-        for line in f:
-            entry = json.loads(line)
-            message = entry.get("message") or {}
-            if entry.get("type") != "message" or message.get("role") != "assistant":
-                continue
-            calls = [p for p in message.get("content") or []
-                     if isinstance(p, dict) and p.get("type") == "toolCall"]
-            flags.append(bool(calls) and all(
-                c.get("name") in ("write", "edit")
-                and str((c.get("arguments") or {}).get("path") or "").endswith("LIVE_CONTEXT.md")
-                for c in calls))
-    return flags
-
-
-def token_advantage(a_out_i, a_eff_i, is_context_management_turn, w_eff=0.25):
-    """Advantage for the response tokens of one turn of rollout i."""
-    return a_out_i + (w_eff * a_eff_i if is_context_management_turn else 0.0)
+```json
+{"group": "q17", "reward": 1.0, "stats": "runs/q17_a.clm-stats.json", "session": "runs/q17_a.jsonl"}
+{"group": "q17", "reward": 0.0, "stats": "runs/q17_b.clm-stats.json", "session": "runs/q17_b.jsonl"}
 ```
 
-Example for one group:
+```bash
+python scripts/rl_advantage.py --manifest rollouts.jsonl --out advantages.jsonl
+```
+
+Options: `--w-eff` (default 0.25) and `--solved-threshold` (default 1.0; a rollout solved
+the task when its reward is at least this value). Relative paths are read from the
+manifest's directory. A summary line with the number of groups, clean rollouts and groups
+that have an efficiency ranking goes to stderr.
+
+Each output line describes one rollout:
+
+| Field | Meaning |
+| --- | --- |
+| `flops`, `clean` | `cost.flopsPrefixMatch` and the clean-finish check of section 2 |
+| `qualifies` | solved and clean, i.e. the rollout is in G⁺ |
+| `a_out`, `a_eff` | the two terms of section 3 |
+| `advantage_task_turn` | advantage of a turn that is not a context-management turn (`a_out`) |
+| `advantage_context_management_turn` | advantage of a context-management turn (`a_out + w_eff * a_eff`) |
+| `context_management_turns` | with `session`: one flag per assistant message, in order |
+| `turn_advantages` | with `session`: the advantage of each assistant message, in order |
+
+In a headless rollout the per-turn lists have one entry per model request, in the same
+order as the `steps` arrays of the stats file.
+
+The four functions can also be imported:
 
 ```python
+from rl_advantage import rollout_cost, group_advantages, context_management_turns, token_advantage
+
 costs = [rollout_cost(p) for p in stats_paths]
 a_out, a_eff = group_advantages(rewards, [c[0] for c in costs], [c[1] for c in costs])
 ```
