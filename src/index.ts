@@ -49,18 +49,7 @@ import {
 	type BudgetPolicyConfig,
 	type BudgetReading,
 } from "./budget.ts";
-import {
-	DEFAULT_FLOPS_CONFIG,
-	isFlopsRequestRecord,
-	PREFIX_REUSE_FLOPS_ENTRY,
-	PREFIX_REUSE_FLOPS_SUMMARY_ENTRY,
-	PrefixReuseMeter,
-	resolveFlopsConstants,
-	type FlopsConfig,
-	type FlopsSummaryRecord,
-	type ResponseUsage,
-} from "./flops.ts";
-import { statsFilePath, TrajectoryStats, writeFileAtomic, type AnnotatedFlopsRecord, type StatsConfig } from "./stats.ts";
+import { StatsRecorder, STATS_ENTRY, type ResponseUsage } from "./stats.ts";
 import { classifyMirrorToolCall } from "./mirror-guard.ts";
 import { capObservations, resolveObservationCap, type ObservationCapPolicy } from "./observation.ts";
 import {
@@ -249,16 +238,11 @@ export interface LiveContextExtensionOptions {
 	 */
 	banner?: { enabled?: boolean; markerPath?: string };
 	/**
-	 * Prefix-reuse FLOPs accounting (`src/flops.ts`): model constants, or `model: "off"`.
-	 * Accounting only; it never changes a request.
+	 * Accounting records (`src/stats.ts`): one small `pi-clm-stats` session entry per provider
+	 * request, native compaction and end of run. Off unless true (the package entry passes
+	 * `PI_CLM_STATS`); when off, no accounting hook is registered. Never changes a request.
 	 */
-	flops?: Partial<FlopsConfig>;
-	/**
-	 * Trajectory stats file (`src/stats.ts`), built on the FLOPs meter (nothing is written when
-	 * `flops.model` is `off`). Off unless given, so hosts and tests never write it by accident;
-	 * the package entry passes `statsConfigFromEnv()`, which is on by default. Accounting only.
-	 */
-	stats?: Partial<StatsConfig>;
+	stats?: boolean;
 }
 
 export default function liveContextExtension(pi: ExtensionAPI, options: LiveContextExtensionOptions = {}): void {
@@ -283,13 +267,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	let revivalFailedAt: number | undefined;
 	const pressure = new PressureTracker();
 	const continuitySize = new ContinuitySizeTracker();
-	const flopsConfig: FlopsConfig = { ...DEFAULT_FLOPS_CONFIG, ...(options.flops ?? {}) };
-	const flopsMeter = flopsConfig.model === "off" ? undefined : new PrefixReuseMeter(flopsConfig.source);
-	const stats = flopsMeter && options.stats && options.stats.enabled !== false
-		? new TrajectoryStats({ steps: options.stats.steps !== false })
-		: undefined;
-	/** A failed stats write is reported once per session; the run goes on. */
-	let statsWriteWarned = false;
+	const recorder = options.stats === true ? new StatsRecorder() : undefined;
 	let budgetPolicy = resolveBudgetPolicy(options.budget);
 	let observationCap = resolveObservationCap(options.observationCap);
 	let overflowGuard = resolveOverflowGuard(options.overflow);
@@ -717,17 +695,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		lastBudgetReading = undefined;
 		projectionReplaced = false;
 		calibrator.reset();
-		const flopsRecords = branch.flatMap((entry) =>
-			entry.type === "custom" && entry.customType === PREFIX_REUSE_FLOPS_ENTRY && isFlopsRequestRecord(entry.data) ? [entry.data as AnnotatedFlopsRecord] : [],
-		);
-		flopsMeter?.restore(flopsRecords);
-		const summaries = branch.flatMap((entry) =>
-			entry.type === "custom" && entry.customType === PREFIX_REUSE_FLOPS_SUMMARY_ENTRY && entry.data && typeof entry.data === "object" ? [entry.data as Partial<FlopsSummaryRecord>] : [],
-		);
-		// Unmeasured responses are not in the per-request records: continue from the last summary.
-		const lastUnmeasured = summaries.at(-1)?.unmeasuredResponses;
-		if (flopsMeter && typeof lastUnmeasured === "number" && Number.isFinite(lastUnmeasured)) flopsMeter.unmeasuredResponses = lastUnmeasured;
-		stats?.restore({ records: flopsRecords, states: reconstructLiveContextHistory(branch), summaryCount: summaries.length });
+		recorder?.restore(branch);
 		updateStatus(ctx);
 	}
 
@@ -736,40 +704,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		const model = ctx.model as { id?: string; provider?: string } | undefined;
 		if (!model?.id) return undefined;
 		return model.provider ? `${model.provider}/${model.id}` : model.id;
-	}
-
-	/**
-	 * Rewrite the trajectory stats file (src/stats.ts) from the meter. Never throws: a failed
-	 * write is reported once per session and the run continues.
-	 */
-	function writeStats(ctx: ExtensionContext): void {
-		if (!stats || !flopsMeter) return;
-		const meter = { totals: flopsMeter.totals, constants: flopsMeter.lastConstants, unmeasuredResponses: flopsMeter.unmeasuredResponses };
-		if (!stats.hasContent(meter)) return;
-		let path: string | undefined;
-		try {
-			const sessionFile = ctx.sessionManager.getSessionFile?.() ?? undefined;
-			path = statsFilePath({ file: options.stats?.file }, sessionFile);
-			if (!path) return;
-			const window = ctx.model?.contextWindow;
-			const document = stats.document(meter, {
-				sessionId: ctx.sessionManager.getSessionId?.(),
-				sessionFile,
-				model: modelLabel(ctx),
-				budget: editingMode === "clm" ? resolveBudget(budgetPolicy, window)?.budget : undefined,
-				contextWindow: typeof window === "number" && Number.isFinite(window) && window > 0 ? window : undefined,
-			});
-			writeFileAtomic(path, `${JSON.stringify(document)}\n`);
-		} catch (error) {
-			if (statsWriteWarned) return;
-			statsWriteWarned = true;
-			const message = error instanceof Error ? error.message : String(error);
-			try {
-				ctx.ui.notify(`pi-clm: trajectory stats file not written${path ? ` (${path})` : ""}: ${message}`, "warning");
-			} catch {
-				// Reporting must not break the run either.
-			}
-		}
 	}
 
 	function queueOutcomeNotice(message: string): void {
@@ -872,7 +806,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		const percent = ctx.getContextUsage?.()?.percent;
 		const tier = pressure.observe(percent);
 		if (tier === undefined || percent === null || percent === undefined) return undefined;
-		stats?.noteReminder(`${tier}%`);
+		recorder?.noteReminder(`${tier}%`);
 		return pressureNoticeText(percent, tier, store?.filePath);
 	}
 
@@ -911,7 +845,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		projectionReplaced = false;
 		const tier = budgetTracker.observe(reading, budgetTiers(budgetPolicy, reading.budget, reading.reserve));
 		if (!tier) return undefined;
-		stats?.noteReminder(tier.label);
+		recorder?.noteReminder(tier.label);
 		return budgetNoticeText(reading, tier, store?.filePath);
 	}
 
@@ -1377,7 +1311,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				return;
 			case "reset":
 				persist(resetProjectionState(state, "Projection reset by user."));
-				stats?.noteEdit("reset");
 				lifecycleEpoch++;
 				turnBaseline = undefined;
 				currentContextView = undefined;
@@ -1419,7 +1352,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
-		statsWriteWarned = false;
 		pressure.reset();
 		budgetTracker.reset();
 		mirrorMutationSeen = false;
@@ -1508,7 +1440,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		} else {
 			invalidationStreak += 1;
 			persist(resetProjectionState(state, projection.reason));
-			stats?.noteEdit("reset");
 			let notice = `Discarded a stale projection: ${projection.reason}`;
 			if (invalidationStreak >= 2) {
 				notice +=
@@ -1548,7 +1479,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				if (guarded.withheld.length > 0) {
 					effectiveMessages = guarded.messages;
 					pendingOverflowNotice = overflowNoticeText(guarded, limit);
-					stats?.noteGuardWithheld();
+					recorder?.noteGuardWithheld();
 				}
 			}
 		}
@@ -1718,53 +1649,26 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		return patched;
 	});
 
-	// Prefix-reuse FLOPs (src/flops.ts): observe each payload as sent and the usage of its
+	// Accounting records (src/stats.ts): observe each payload as sent and the usage of its
 	// response. Accounting only — these handlers never return a change.
-	if (flopsMeter) {
-		pi.on("before_provider_request", (event, ctx) => {
-			flopsMeter.observeRequest(event.payload);
-			// A new run after agent_end/session_shutdown: the file stops saying `final`.
-			if (stats?.requestStarted(Date.now())) writeStats(ctx);
+	if (recorder) {
+		pi.on("before_provider_request", (event) => {
+			recorder.observeRequest(event.payload, Date.now());
 			return undefined;
 		});
 
 		pi.on("message_end", (event, ctx) => {
-			const message = event.message as { role?: string; usage?: ResponseUsage; model?: string; timestamp?: number | string };
+			const message = event.message as { role?: string; usage?: ResponseUsage; model?: string };
 			if (message?.role !== "assistant") return undefined;
-			const model = ctx.model?.id ?? message.model;
-			const at = message.timestamp === undefined ? undefined : new Date(message.timestamp);
-			const record = flopsMeter.observeResponse(message.usage, {
-				model,
-				at: at && !Number.isNaN(at.valueOf()) ? at.toISOString() : undefined,
-				constants: resolveFlopsConstants(flopsConfig, model),
-			});
-			const annotation = stats?.responseEnded(record, Date.now());
-			if (record) pi.appendEntry(PREFIX_REUSE_FLOPS_ENTRY, annotation ? { ...record, stats: annotation } : record);
-			// Also after a response without usage (provider error, context-length error, abort), so
-			// `failedRequests` is current when the run is killed right after it.
-			writeStats(ctx);
+			pi.appendEntry(STATS_ENTRY, recorder.observeResponse(message.usage, ctx.model?.id ?? message.model, Date.now()));
 			return undefined;
 		});
 
 		// Pi's native compaction summarizes with its own model call, outside the request hooks:
-		// count it from the usage the compaction entry reports.
+		// record the usage the compaction entry reports.
 		pi.on("session_compact", (event, ctx) => {
-			const entry = event.compactionEntry as { usage?: ResponseUsage; timestamp?: string } | undefined;
-			const model = ctx.model?.id;
-			const record = flopsMeter.observeCompaction(entry?.usage, {
-				reason: event.reason,
-				model,
-				at: entry?.timestamp,
-				constants: resolveFlopsConstants(flopsConfig, model),
-			});
-			pi.appendEntry(PREFIX_REUSE_FLOPS_ENTRY, record);
-			stats?.compactionCounted(record);
-		});
-
-		pi.on("agent_end", () => {
-			if (flopsMeter.totals.requests > 0 || flopsMeter.totals.compaction.withoutUsage > 0) {
-				pi.appendEntry(PREFIX_REUSE_FLOPS_SUMMARY_ENTRY, flopsMeter.summary());
-			}
+			const entry = event.compactionEntry as { usage?: ResponseUsage } | undefined;
+			pi.appendEntry(STATS_ENTRY, recorder.observeCompaction(entry?.usage, { reason: event.reason, model: ctx.model?.id }));
 		});
 	}
 
@@ -1835,7 +1739,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 					at,
 				},
 			});
-			stats?.noteEdit("rejected");
 			queueOutcomeNotice(`Edit rejected: ${rejectionMessage}`);
 			updateStatus(ctx);
 			return;
@@ -1870,7 +1773,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 					at,
 				},
 			});
-			stats?.noteEdit("rejected");
 			queueOutcomeNotice(`Edit rejected: ${rejectionMessage}`);
 			updateStatus(ctx);
 			return;
@@ -1896,7 +1798,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			ctx.ui.notify("Live-context checkpoint persistence failed; previous revision retained.", "error");
 			return;
 		}
-		stats?.noteEdit("applied", { before: beforeTokens, after: afterTokens });
 		const managedContinuity = continuityMessage(ctx, result.messages);
 		const modelEffectiveMessages = withManagedContinuity(result.messages, managedContinuity);
 		currentContextView = {
@@ -1923,7 +1824,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 
 	pi.on("session_compact", async (_event, ctx) => {
 		persist(resetProjectionState(state, "Projection reset after native Pi compaction."));
-		stats?.noteEdit("reset");
 		lifecycleEpoch++;
 		turnBaseline = undefined;
 		currentContextView = undefined;
@@ -1942,17 +1842,22 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		store = undefined;
 	});
 
-	// Trajectory stats file: registered last, so each write sees what the handlers above
-	// recorded for the same event (the compaction's reset, the run's summary entry).
-	if (stats) {
-		pi.on("session_compact", (_event, ctx) => writeStats(ctx));
+	// End-of-run records, registered last. A shutdown is recorded only on a branch that has
+	// accounting entries.
+	if (recorder) {
+		const endInfo = (ctx: ExtensionContext) => {
+			const window = ctx.model?.contextWindow;
+			return {
+				model: modelLabel(ctx),
+				budget: editingMode === "clm" ? resolveBudget(budgetPolicy, window)?.budget : undefined,
+				contextWindow: typeof window === "number" && Number.isFinite(window) && window > 0 ? window : undefined,
+			};
+		};
 		pi.on("agent_end", (_event, ctx) => {
-			stats.agentEnded();
-			writeStats(ctx);
+			pi.appendEntry(STATS_ENTRY, recorder.end("agent_end", endInfo(ctx)));
 		});
 		pi.on("session_shutdown", (_event, ctx) => {
-			stats.sessionShutdown();
-			writeStats(ctx);
+			if (recorder.entries > 0) pi.appendEntry(STATS_ENTRY, recorder.end("session_shutdown", endInfo(ctx)));
 		});
 	}
 }
