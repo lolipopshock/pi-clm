@@ -389,6 +389,10 @@ def session_stats(path, config, budget=None, context_window=None, steps=True, se
             "flopsSource": source,
             "flopsPrefixMatch": None if no_flops else t["prefixMatchFlops"],
             "flopsServerCached": None if no_flops else t["serverCachedFlops"],
+            # Tokens the model generated (provider output counts, reasoning included) over all
+            # model calls, compaction summaries included; prompt input such as system and user
+            # text and tool results is not counted. Needs no model constants.
+            "decodedTokens": t["outputTokens"],
             "constants": last_constants,
         },
         "tokens": {

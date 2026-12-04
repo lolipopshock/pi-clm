@@ -41,6 +41,11 @@ prompt, so the one that reaches the server first pays for the shared prefix and 
 can get it from the cache, and eviction under load changes the count again. That is the
 right number for measuring a deployment, and noise for ranking rollouts within a group.
 
+If you would rather rank by generated text than by compute, or the model has no FLOP
+constants (a hosted model), use `cost.decodedTokens`: the tokens the model generated over all
+model calls, with system and user input and tool results not counted. `rl_advantage.py
+--cost decoded` uses it (section 4).
+
 The cost covers every model call of the rollout, including the turns that edit the context
 and Pi's own compaction summaries. An edit is therefore only rewarded when it saves more
 compute afterwards than the edit and the re-prefill after it cost.
@@ -54,7 +59,7 @@ finished cleanly**:
   process leaves `final: false`, and a session closed before the agent ended has
   `endReason: "session_shutdown"`; in both cases the cost is the cost so far, not the cost of
   a finished run.
-- `cost.flopsPrefixMatch` is a number (not `null`).
+- the chosen cost (`cost.flopsPrefixMatch`, or `cost.decodedTokens` with `--cost decoded`) is a number (not `null`).
 
 ## 3. The advantage
 
@@ -149,7 +154,8 @@ of one prompt, and `reward` comes from your grader:
 python docs/examples/rl_advantage.py --manifest rollouts.jsonl --out advantages.jsonl
 ```
 
-Options: `--w-eff` (default 0.25) and `--solved-threshold` (default 1.0; a rollout solved
+Options: `--cost` (`flops`, the default, uses `cost.flopsPrefixMatch`; `decoded` uses
+`cost.decodedTokens`), `--w-eff` (default 0.25) and `--solved-threshold` (default 1.0; a rollout solved
 the task when its reward is at least this value). Relative paths are read from the
 manifest's directory. A summary line with the number of groups, clean rollouts and groups
 that have an efficiency ranking goes to stderr.
@@ -158,7 +164,8 @@ Each output line describes one rollout:
 
 | Field | Meaning |
 | --- | --- |
-| `flops`, `clean` | `cost.flopsPrefixMatch` and the clean-finish check of section 2 |
+| `cost`, `cost_metric` | the rollout's cost (`cost.flopsPrefixMatch` or `cost.decodedTokens`) and which one (`flops` / `decoded`) |
+| `clean` | the clean-finish check of section 2 |
 | `qualifies` | solved and clean, i.e. the rollout is in G⁺ |
 | `a_out`, `a_eff` | the two terms of section 3 |
 | `advantage_task_turn` | advantage of a turn that is not a context-management turn (`a_out`) |
@@ -174,7 +181,7 @@ The four functions can also be imported:
 ```python
 from rl_advantage import rollout_cost, group_advantages, context_management_turns, token_advantage
 
-costs = [rollout_cost(p) for p in stats_paths]
+costs = [rollout_cost(p) for p in stats_paths]          # or rollout_cost(p, "decoded")
 a_out, a_eff = group_advantages(rewards, [c[0] for c in costs], [c[1] for c in costs])
 ```
 

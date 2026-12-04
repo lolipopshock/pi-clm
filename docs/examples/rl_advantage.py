@@ -12,9 +12,10 @@ those of docs/rl-training.md:
                                                    its group did; 0 otherwise
     A[i, t] = A_out_i + w_eff * A_eff_i * m_i[t]   m_i[t] = 1 on context-management turns
 
-c_i is the rollout's prefix-reuse FLOPs (`cost.flopsPrefixMatch` of its stats file, written
-from the session by docs/examples/clm_stats.py) and
-c_bar the mean over the qualifying rollouts of the group.
+c_i is the rollout's cost from its stats file (written from the session by
+docs/examples/clm_stats.py): prefix-reuse FLOPs (`cost.flopsPrefixMatch`, the default) or,
+with `--cost decoded`, the tokens the model generated (`cost.decodedTokens`, available for
+any model). c_bar is the mean over the qualifying rollouts of the group.
 
 Manifest line:
     {"group": "<prompt id>", "reward": 1.0,
@@ -33,16 +34,20 @@ from collections import OrderedDict
 MIRROR_NAME = "LIVE_CONTEXT.md"
 
 
-def rollout_cost(stats_path):
-    """(prefix-reuse FLOPs, finished cleanly) of one rollout, from its stats file."""
+COST_FIELDS = {"flops": "flopsPrefixMatch", "decoded": "decodedTokens"}
+
+
+def rollout_cost(stats_path, metric="flops"):
+    """(cost, finished cleanly) of one rollout, from its stats file. `metric` is "flops"
+    (prefix-reuse FLOPs) or "decoded" (tokens the model generated)."""
     with open(stats_path) as f:
         s = json.load(f)
-    flops = (s.get("cost") or {}).get("flopsPrefixMatch")
-    clean = s.get("final") is True and s.get("endReason") == "agent_end" and flops is not None
-    return flops, clean
+    cost = (s.get("cost") or {}).get(COST_FIELDS[metric])
+    clean = s.get("final") is True and s.get("endReason") == "agent_end" and cost is not None
+    return cost, clean
 
 
-def group_advantages(rewards, flops, clean, solved=lambda r: r >= 1.0):
+def group_advantages(rewards, costs, clean, solved=lambda r: r >= 1.0):
     """Outcome and efficiency terms for the rollouts of one prompt.
 
     The outcome term is centred on the group mean and not divided by the group's
@@ -55,10 +60,10 @@ def group_advantages(rewards, flops, clean, solved=lambda r: r >= 1.0):
     a_eff = [0.0] * n
     good = [i for i in range(n) if solved(rewards[i]) and clean[i]]
     if len(good) >= 2:
-        mean_cost = sum(flops[i] for i in good) / len(good)
+        mean_cost = sum(costs[i] for i in good) / len(good)
         if mean_cost > 0:
             for i in good:
-                a_eff[i] = max(-1.0, min(1.0, (mean_cost - flops[i]) / mean_cost))
+                a_eff[i] = max(-1.0, min(1.0, (mean_cost - costs[i]) / mean_cost))
     return a_out, a_eff
 
 
@@ -94,6 +99,8 @@ def main(argv=None):
     ap.add_argument("--manifest", required=True, help="JSONL: group, reward, stats[, session]")
     ap.add_argument("--out", required=True, help="output JSONL, one line per rollout")
     ap.add_argument("--w-eff", type=float, default=0.25, help="weight of the efficiency term (default 0.25)")
+    ap.add_argument("--cost", choices=sorted(COST_FIELDS), default="flops",
+                    help="cost of a rollout: prefix-reuse FLOPs (default) or decoded (generated) tokens")
     ap.add_argument("--solved-threshold", type=float, default=1.0,
                     help="a rollout solved the task when reward >= this value")
     args = ap.parse_args(argv)
@@ -117,7 +124,7 @@ def main(argv=None):
     with open(args.out, "w") as out:
         for gid, rows in groups.items():
             rewards = [float(r["reward"]) for r in rows]
-            costs = [rollout_cost(resolve(r["stats"])) for r in rows]
+            costs = [rollout_cost(resolve(r["stats"]), args.cost) for r in rows]
             a_out, a_eff = group_advantages(
                 rewards, [c[0] for c in costs], [c[1] for c in costs], solved)
             good = [i for i in range(len(rows)) if solved(rewards[i]) and costs[i][1]]
@@ -130,7 +137,8 @@ def main(argv=None):
                     "group": gid,
                     "stats": row["stats"],
                     "reward": rewards[i],
-                    "flops": costs[i][0],
+                    "cost": costs[i][0],
+                    "cost_metric": args.cost,
                     "clean": costs[i][1],
                     "qualifies": i in good,                 # solved and finished cleanly
                     "a_out": a_out[i],

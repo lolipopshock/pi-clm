@@ -141,6 +141,8 @@ describe("clm_stats.py", () => {
 	const expected = () => {
 		const document = JSON.parse(readFileSync(join(fixtures, "stats-session.expected.clm-stats.json"), "utf8"));
 		delete document.sessionFile;
+		// Added after the fixture was written: generated tokens over all model calls.
+		document.cost = { ...document.cost, decodedTokens: document.tokens.outputSum };
 		return document;
 	};
 
@@ -187,6 +189,8 @@ describe("clm_stats.py", () => {
 		assert.equal(explicit.cost.flopsPrefixMatch, 2 * (explicit.tokens.promptSum - explicit.tokens.prefixReusedSum + explicit.tokens.outputSum));
 		const off = run(session, ["--flops-model", "off"]);
 		assert.deepEqual([off.cost.flops, off.cost.constants, off.tokens.promptSum], [null, null, 23_820]);
+		assert.equal(off.cost.decodedTokens, off.steps.outputTokens.reduce((a: number, b: number) => a + b, 0), "decoded tokens need no constants");
+		assert.equal(off.cost.decodedTokens, off.tokens.outputSum);
 		const directory = mkdtempSync(join(tmpdir(), "pi-clm-stats-"));
 		try {
 			const empty = join(directory, "empty.jsonl");

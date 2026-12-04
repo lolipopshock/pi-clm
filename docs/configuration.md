@@ -189,6 +189,7 @@ applicable, never zero.
 | `cost.flopsSource` | `"server-cached-tokens"` or `"prefix-match"` (see `--source`) |
 | `cost.flopsPrefixMatch` | total FLOPs with the prefix match |
 | `cost.flopsServerCached` | total FLOPs with the server's cached tokens; `null` once a request reported no count |
+| `cost.decodedTokens` | total tokens the model generated over all model calls (provider output counts, reasoning included, compaction summaries included); system and user input and tool results are not counted. Available for any model, no constants needed (equals `tokens.outputSum`) |
 | `cost.constants` | the FLOP constants used (`perToken`, `perAttentionPair`, `source`), or `null` |
 | `tokens.requests` | agent requests counted (responses with a prompt count) |
 | `tokens.modelCalls` | `requests` plus counted compaction summaries (= the number of steps) |
