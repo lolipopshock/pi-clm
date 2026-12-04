@@ -1823,6 +1823,164 @@ describe("pi-clm entry point", () => {
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 
+	test("CLM: accounting records are off by default: no entries, nothing on the request path", async () => {
+		const names = ["PI_CLM_STATS"] as const;
+		const saved = process.env.PI_CLM_STATS;
+		const drive = async (register: (harness: Harness) => void) => {
+			const harness = createHarness();
+			harness.ctx.model = { id: "qwen3.6-27b", provider: "vllm", contextWindow: 65_536, maxTokens: 4096 };
+			harness.ctx.getSystemPrompt = () => "";
+			register(harness);
+			await emit(harness, "session_start", { reason: "startup" });
+			try {
+				await emit(harness, "before_provider_request", { payload: { messages: [{ role: "user", content: "hi" }] } });
+				await emit(harness, "message_end", { message: { role: "assistant", content: [], usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } }, stopReason: "stop", timestamp: 1 } });
+				await emit(harness, "session_compact", { compactionEntry: { usage: { input: 5, output: 1 } }, reason: "manual" });
+				await emit(harness, "agent_end", { messages: [] });
+			} finally { await emit(harness, "session_shutdown", {}); }
+			return harness.branch.filter((entry) => entry.customType === "pi-clm-stats" || entry.customType === "pi-clm-flops");
+		};
+		try {
+			delete process.env.PI_CLM_STATS;
+			assert.deepEqual(await drive((harness) => liveContextExtension(harness.pi, { editingMode: "clm" })), []);
+			assert.deepEqual(await drive((harness) => clmExtension(harness.pi)), [], "PI_CLM_STATS unset");
+			process.env.PI_CLM_STATS = "off";
+			assert.deepEqual(await drive((harness) => clmExtension(harness.pi)), []);
+			// Off registers no accounting handler at all.
+			const off = createHarness();
+			const on = createHarness();
+			liveContextExtension(off.pi, { editingMode: "clm" });
+			liveContextExtension(on.pi, { editingMode: "clm", stats: true });
+			for (const name of ["before_provider_request", "message_end", "session_compact", "agent_end", "session_shutdown"]) {
+				assert.equal((on.handlers.get(name)?.length ?? 0) - (off.handlers.get(name)?.length ?? 0), 1, name);
+			}
+			process.env.PI_CLM_STATS = "on";
+			const entries = await drive((harness) => clmExtension(harness.pi));
+			assert.deepEqual(entries.map((entry) => entry.data.kind), ["request", "compaction", "end", "end"]);
+		} finally {
+			for (const name of names) {
+				if (saved === undefined) delete process.env[name];
+				else process.env[name] = saved;
+			}
+		}
+	});
+
+	test("CLM: with stats on, one entry per request, compaction and end of run; payloads and model-visible output unchanged", async () => {
+		const make = (withStats: boolean) => {
+			const harness = createHarness();
+			harness.ctx.model = { id: "qwen3.6-27b", provider: "vllm", contextWindow: 65_536, maxTokens: 4096 };
+			harness.ctx.getSystemPrompt = () => "system";
+			liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 3000, reserve: 500 }, stats: withStats });
+			return harness;
+		};
+		const withStats = make(true);
+		const without = make(false);
+		const big = (id: string) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "z".repeat(8000) }], isError: false, timestamp: 3 });
+		const raw: any[] = [
+			{ role: "user", content: "read all", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }, { type: "toolCall", id: "c2", name: "read", arguments: {} }], api: "t", provider: "t", model: "t", usage: { cost: { total: 0 } }, stopReason: "toolUse", timestamp: 2 },
+			big("c1"), big("c2"),
+		];
+		const visible: Record<string, string[]> = { withStats: [], without: [] };
+		const mirrorDirectory = async (harness: Harness) => {
+			await harness.commands.get("clm").handler("path", harness.ctx);
+			return harness.notifications.at(-1)!.replace(/\/[^/]*$/, "");
+		};
+		const step = async (name: string, event: any) => {
+			for (const [key, harness] of [["withStats", withStats], ["without", without]] as const) {
+				const payloadBefore = event.payload ? JSON.stringify(event.payload) : undefined;
+				const copy = structuredClone(event);
+				const results = await emit(harness, name, copy);
+				if (name === "before_provider_request") {
+					assert.ok(results.every((value) => value === undefined), "the payload is never replaced");
+					assert.equal(JSON.stringify(copy.payload), payloadBefore, "the payload is never mutated");
+				}
+				const directory = await mirrorDirectory(harness);
+				visible[key]!.push(JSON.stringify(results.filter((value) => value !== undefined)).replaceAll(directory, "<mirror>").replace(/"timestamp":\d+/g, "\"timestamp\":0"));
+			}
+		};
+		const payload = (messages: any[]) => ({ model: "qwen3.6-27b", messages, max_tokens: 4096 });
+		const reply = (input: number, cacheRead: number | undefined, output: number) => ({
+			type: "message_end",
+			message: { role: "assistant", content: [], usage: { input, output, ...(cacheRead === undefined ? {} : { cacheRead }), cacheWrite: 0, totalTokens: 0, cost: { total: 0 } }, stopReason: "toolUse", timestamp: 1 },
+		});
+		await emit(withStats, "session_start", { reason: "startup" });
+		await emit(without, "session_start", { reason: "startup" });
+		const entries = () => withStats.branch.filter((entry) => entry.customType === "pi-clm-stats").map((entry) => entry.data);
+		try {
+			await step("before_agent_start", { systemPrompt: "base" });
+			await step("context", { messages: raw });
+			await step("before_provider_request", { payload: payload(raw) });
+			assert.deepEqual(entries(), [], "nothing before the response");
+			await step("message_end", reply(2000, 0, 50));
+			const first = entries()[0];
+			assert.deepEqual(
+				[first.kind, first.model, first.promptTokens, first.outputTokens, first.cachedTokens, first.reusedTokens, first.prefixOf, first.guardWithheld],
+				["request", "qwen3.6-27b", 2000, 50, 0, 0, null, 1],
+			);
+			assert.equal(first.reminders.length, 1);
+			assert.equal(typeof first.latencyMs, "number");
+			assert.equal(typeof first.sentAt, "string");
+			for (const absent of ["flops", "constants", "cumulative", "prefixMatch", "serverCached"]) assert.equal(absent in first, false, absent);
+
+			const raw2 = [...raw, { role: "assistant", content: [{ type: "text", text: "done" }], api: "t", provider: "t", model: "t", usage: { cost: { total: 0 } }, stopReason: "stop", timestamp: 4 }];
+			await step("context", { messages: raw2 });
+			await step("before_provider_request", { payload: payload(raw2) });
+			await step("message_end", reply(2100, undefined, 20)); // no cache count reported
+			await step("before_provider_request", { payload: payload(raw2) });
+			await step("message_end", reply(0, 0, 0)); // failed: no usage
+			const compactionEntry = { type: "compaction", id: "compaction-1", parentId: null, timestamp: new Date(5).toISOString(), summary: "s", firstKeptEntryId: "x", tokensBefore: 9000, usage: { input: 4000, output: 300, cacheRead: 1000, cacheWrite: 0, totalTokens: 0 } };
+			await step("session_compact", { type: "session_compact", compactionEntry, fromExtension: false, reason: "threshold", willRetry: false });
+			await step("agent_end", { messages: [] });
+			assert.deepEqual(visible.withStats, visible.without, "model-visible output is identical with and without accounting");
+			const all = entries();
+			assert.deepEqual(all.map((entry) => entry.kind), ["request", "request", "no-usage", "compaction", "end"]);
+			assert.deepEqual([all[1].promptTokens, all[1].cachedTokens, all[1].reusedTokens, all[1].prefixOf], [2100, null, 2000, 1]);
+			assert.deepEqual([all[3].reason, all[3].promptTokens, all[3].outputTokens, all[3].cachedTokens], ["threshold", 5000, 300, 1000]);
+			assert.deepEqual(all[4], { v: 1, kind: "end", reason: "agent_end", model: "vllm/qwen3.6-27b", budget: 3000, contextWindow: 65_536, peakPromptTokens: 2100 });
+			assert.equal(without.branch.some((entry) => entry.customType === "pi-clm-stats"), false);
+		} finally {
+			await emit(withStats, "session_shutdown", {});
+			await emit(without, "session_shutdown", {});
+		}
+		assert.deepEqual(entries().at(-1).reason, "session_shutdown");
+	});
+
+	test("CLM: accounting resumes from the branch: the trie continues and nothing is recorded twice", async () => {
+		const first = createHarness();
+		first.ctx.model = { id: "qwen3.6-27b", contextWindow: 65_536, maxTokens: 4096 };
+		first.ctx.getSystemPrompt = () => "";
+		liveContextExtension(first.pi, { editingMode: "clm", stats: true });
+		const user = { role: "user", content: "question" };
+		const call = { role: "assistant", content: "searching" };
+		const toolResult = { role: "tool", content: "result" };
+		const ask = async (harness: Harness, messages: unknown[], input: number, cacheRead: number) => {
+			await emit(harness, "before_provider_request", { payload: { messages, tools: [{ name: "search" }] } });
+			await emit(harness, "message_end", { message: { role: "assistant", content: [], usage: { input, output: 5, cacheRead, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } }, stopReason: "stop", timestamp: 1 } });
+		};
+		await emit(first, "session_start", { reason: "startup" });
+		await ask(first, [user], 1000, 0);
+		await ask(first, [user, call, toolResult], 300, 1000);
+		await emit(first, "agent_end", { messages: [] });
+		await emit(first, "session_shutdown", {});
+		const recorded = first.branch.filter((entry) => entry.customType === "pi-clm-stats").length;
+		assert.equal(recorded, 4);
+
+		const resumed = createHarness([...first.branch]);
+		resumed.ctx.model = first.ctx.model;
+		resumed.ctx.getSystemPrompt = () => "";
+		liveContextExtension(resumed.pi, { editingMode: "clm", stats: true });
+		await emit(resumed, "session_start", { reason: "resume" });
+		assert.equal(resumed.branch.filter((entry) => entry.customType === "pi-clm-stats").length, recorded, "restore appends nothing");
+		try {
+			await ask(resumed, [user, call, toolResult, { role: "assistant", content: "done" }], 100, 1300);
+			const third = resumed.branch.filter((entry) => entry.customType === "pi-clm-stats").at(-1)!.data;
+			assert.deepEqual([third.kind, third.promptTokens, third.reusedTokens, third.reusedUnits, third.prefixOf], ["request", 1400, 1300, 4, 2]);
+		} finally { await emit(resumed, "session_shutdown", {}); }
+		const end = resumed.branch.filter((entry) => entry.customType === "pi-clm-stats").at(-1)!.data;
+		assert.deepEqual([end.kind, end.reason, end.peakPromptTokens], ["end", "session_shutdown", 1400]);
+	});
+
 	test("CLM: /clm-compact sends a fixed prompt asking the model to compact its own context", async (t) => {
 		const harness = createHarness();
 		liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 100_000 } });
