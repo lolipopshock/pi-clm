@@ -51,7 +51,6 @@ import {
 } from "./budget.ts";
 import {
 	DEFAULT_FLOPS_CONFIG,
-	formatFlops,
 	isFlopsRequestRecord,
 	PREFIX_REUSE_FLOPS_ENTRY,
 	PREFIX_REUSE_FLOPS_SUMMARY_ENTRY,
@@ -540,36 +539,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			? ` · last ${state.lastOutcome.kind === "applied" ? "edit" : state.lastOutcome.kind} ${new Date(state.lastOutcome.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
 			: " · no edits yet";
 		const messages = raw !== undefined && sent !== undefined ? `messages ~${formatTokens(sent)} sent of ~${formatTokens(raw)} raw${saved}` : "no messages yet";
-		const compute = flopsStatusLine();
-		return [head, `${messages}${outcome}`, `${settingsSummary(ctx)} · /clm for the panel`, ...(compute ? [compute] : []), ...warnings()].join("\n");
-	}
-
-	/**
-	 * `prefix-reuse 1.19 PFLOP (server cached tokens) over 6 requests · prefix match 1.21 PFLOP · prompt 69k tok:
-	 * 49k reused by prefix match, 48k cached by the server`, once a request is counted.
-	 */
-	function flopsStatusLine(): string | undefined {
-		const totals = flopsMeter?.totals;
-		if (!totals || totals.requests === 0) return undefined;
-		const noConstants = totals.requestsWithoutFlops === totals.requests;
-		const requests = `${totals.requests} request${totals.requests === 1 ? "" : "s"}`;
-		const head = noConstants
-			? `prefix-reuse FLOPs: no model constants (PI_CLM_FLOPS_MODEL) · ${requests}`
-			: totals.flops === null
-				? `prefix-reuse FLOPs (${totals.source.replaceAll("-", " ")}): unavailable · ${requests}`
-				: `prefix-reuse ${formatFlops(totals.flops)} (${totals.source.replaceAll("-", " ")}) over ${requests}`;
-		const other = noConstants
-			? undefined
-			: totals.source === "server-cached-tokens"
-				? `prefix match ${formatFlops(totals.prefixMatchFlops)}`
-				: totals.serverCachedFlops !== null && totals.serverPositiveRequests > 0 ? `server cached tokens ${formatFlops(totals.serverCachedFlops)}` : undefined;
-		const server = totals.serverCachedTokens !== null && totals.serverPositiveRequests > 0 ? `, ${formatTokens(totals.serverCachedTokens)} cached by the server` : "";
-		const { count, withoutUsage } = totals.compaction;
-		const compactionNote = count + withoutUsage === 0
-			? undefined
-			: `includes ${count} native compaction summar${count === 1 ? "y" : "ies"}${withoutUsage > 0 ? ` (${withoutUsage} without reported usage, not counted)` : ""}`;
-		return [head, other, `prompt ${formatTokens(totals.promptTokens)} tok: ${formatTokens(totals.prefixReusedTokens)} reused by prefix match${server}`, compactionNote]
-			.filter(Boolean).join(" · ");
+		return [head, `${messages}${outcome}`, `${settingsSummary(ctx)} · /clm for the panel`, ...warnings()].join("\n");
 	}
 
 	/** Grouped details: the text form of the panel's settings page. */

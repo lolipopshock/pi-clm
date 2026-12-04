@@ -1888,9 +1888,6 @@ describe("pi-clm entry point", () => {
 			assert.deepEqual(live.steps.kind, ["request", "request", "summary"]);
 			assert.deepEqual([live.final, live.endReason, live.agentRuns, live.tokens.promptSum], [true, "agent_end", 1, summary[0].totals.promptTokens]);
 
-			await harness.commands.get("clm").handler("status", harness.ctx);
-			const status = harness.notifications.at(-1)!;
-			assert.match(status, /prefix-reuse [0-9.]+ [PT]FLOP \(server cached tokens\) over 3 requests · prefix match [0-9.]+ [PT]FLOP · prompt 22\.3k tok: 1k reused by prefix match, 1k cached by the server · includes 1 native compaction summary$/);
 
 			// Resume: totals and reuse history come back from the session entries.
 			const resumed = createHarness([...harness.branch]);
@@ -1899,9 +1896,6 @@ describe("pi-clm entry point", () => {
 			resumed.ctx.getSystemPrompt = () => "";
 			await emit(resumed, "session_start", { reason: "resume" });
 			try {
-				// Same totals after resume (no double counting of the compaction).
-				await resumed.commands.get("clm").handler("status", resumed.ctx);
-				assert.equal(resumed.notifications.at(-1)!.split("\n").at(-1), status.split("\n").at(-1));
 				await emit(resumed, "before_provider_request", {
 					type: "before_provider_request",
 					payload: { model: "qwen3.6-27b", messages: [user, call, toolResult, { role: "assistant", content: "done" }], tools: [{ type: "function", function: { name: "search" } }], max_tokens: 4096 },
