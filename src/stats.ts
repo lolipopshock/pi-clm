@@ -87,8 +87,11 @@ export interface CompactionStatsEntry {
 	cachedTokens: number | null;
 }
 
-/** End of a run (`agent_end`) or of the session process (`session_shutdown`). */
-export interface EndStatsEntry {
+/**
+ * End of a run (`agent_end`) or of the session process (`session_shutdown`). Reminders and
+ * guard withholdings of a context pass whose request was never answered are attached here.
+ */
+export interface EndStatsEntry extends ContextEvents {
 	v: 1;
 	kind: "end";
 	reason: "agent_end" | "session_shutdown";
@@ -240,10 +243,7 @@ export class StatsRecorder {
 		const pending = this.pending;
 		this.pending = undefined;
 		const timing = pending ? { sentAt: new Date(pending.sentAtMs).toISOString(), latencyMs: Math.max(0, nowMs - pending.sentAtMs) } : {};
-		const events: ContextEvents = {};
-		if (this.events.reminders.length > 0) events.reminders = [...this.events.reminders];
-		if (this.events.guard > 0) events.guardWithheld = this.events.guard;
-		this.events = { reminders: [], guard: 0 };
+		const events = this.takeEvents();
 		this.entries += 1;
 		const prompt = promptTokens(usage);
 		if (!pending || prompt <= 0) return { v: 1, kind: "no-usage", ...timing, ...(model ? { model } : {}), ...events };
@@ -310,6 +310,7 @@ export class StatsRecorder {
 	}
 
 	end(reason: EndStatsEntry["reason"], info: { model?: string; budget?: number; contextWindow?: number }): EndStatsEntry {
+		const events = this.takeEvents();
 		this.entries += 1;
 		return {
 			v: 1,
@@ -319,7 +320,17 @@ export class StatsRecorder {
 			...(info.budget !== undefined ? { budget: info.budget } : {}),
 			...(info.contextWindow !== undefined ? { contextWindow: info.contextWindow } : {}),
 			...(this.peak !== undefined ? { peakPromptTokens: this.peak } : {}),
+			...events,
 		};
+	}
+
+	/** Reminders and guard withholdings since the last entry, cleared. */
+	private takeEvents(): ContextEvents {
+		const events: ContextEvents = {};
+		if (this.events.reminders.length > 0) events.reminders = [...this.events.reminders];
+		if (this.events.guard > 0) events.guardWithheld = this.events.guard;
+		this.events = { reminders: [], guard: 0 };
+		return events;
 	}
 
 	private child(node: TrieNode, key: string, weight: number, request: number): TrieNode {
