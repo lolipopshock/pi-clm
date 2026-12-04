@@ -46,26 +46,23 @@ compaction by editing its mirror, with a fixed prompt you can replace.
 
 ## Compute accounting
 
-pi-clm also counts the compute of every request as **prefix-reuse FLOPs**, the cost
-measure of [Context Language Models](https://arxiv.org/abs/2609.37725): a server with
-prefix caching reuses the longest leading part of the prompt it has already seen and
-prefills only the rest, so an edit in the middle of the context costs a re-prefill of
-everything after it. The reused part comes from the server's cache-hit count when it reports
-one, and from pi-clm's own prefix match otherwise; both are recorded. Each request is recorded in the session (`pi-clm-flops` entries, also
-printed by `--mode json`), each run ends with a `pi-clm-flops-summary` entry, and
-`/clm status` and the overview show the running total. A small JSON file next to the session
-file (`<session>.clm-stats.json`) holds the same cost figures with token counts and the peak
-context size, rewritten after every request so it is current even when a run is cut short
-([configuration.md](configuration.md#trajectory-stats-file)). This is bookkeeping only;
-nothing is sent to the model. See [configuration.md](configuration.md#prefix-reuse-flops).
+With `PI_CLM_STATS=on`, pi-clm records in the session file what each request cost: one small
+`pi-clm-stats` entry per request, per native compaction and per end of run, with the
+provider's token counts, the server's cache-hit count and pi-clm's own prefix match (how much
+of the prompt led an earlier request too, which needs the payload as sent and so is measured
+live). The cost measure of [Context Language Models](https://arxiv.org/abs/2609.37725),
+**prefix-reuse FLOPs**, and a per-run stats file are computed after the run from the session
+file by [`docs/examples/clm_stats.py`](examples/clm_stats.py). Off by default; bookkeeping
+only, nothing is sent to the model or shown in the panel. See
+[configuration.md](configuration.md#accounting-records).
 
 ## The panel
 
 `/clm` opens the panel; `/clm overview|input|edits|settings` opens a page directly
 (outside the TUI it prints the page). `1–4` or `Tab` switch pages, `q` closes.
 
-- **overview** — context size per request, the budget as a dashed line, the points
-  where an edit was accepted, and the prefix-reuse FLOPs so far. It opens on the latest request; `← →` step through
+- **overview** — context size per request, the budget as a dashed line, and the points
+  where an edit was accepted. It opens on the latest request; `← →` step through
   compaction points (the chart pans to keep the selection centred) and back to now; `z`
   cycles the x axis between **all** (the whole history fitted into the width, the default;
   peak per bucket), **detail** (one column per request, panning) and **turns** (one column

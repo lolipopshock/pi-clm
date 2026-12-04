@@ -1,13 +1,15 @@
 # Using pi-clm rollouts for RL training
 
 pi-clm can serve as the rollout harness for reinforcement learning of context management:
-the model edits its own context through the mirror, and every rollout leaves the two files a
-trainer needs.
+the model edits its own context through the mirror, and with `PI_CLM_STATS=on` every rollout's
+session file also records what each request cost. After the run,
+[`docs/examples/clm_stats.py`](examples/clm_stats.py) turns it into the stats file, so a
+trainer reads two files.
 
 | file | what the trainer takes from it |
 |------|--------------------------------|
 | `<session>.jsonl` | the trajectory: every request, response and tool result, and which turns edited the mirror |
-| `<session>.clm-stats.json` | the cost of the trajectory: prefix-reuse FLOPs, tokens, peak context, how the run ended ([fields](configuration.md#trajectory-stats-file)) |
+| `<session>.clm-stats.json` | the cost of the trajectory, computed from the session file: prefix-reuse FLOPs, tokens, peak context, how the run ended ([fields](configuration.md#trajectory-stats-file)) |
 
 The task reward comes from your own grader; pi-clm does not know whether a rollout solved the
 task. This page shows how to combine that reward with the cost in the stats file into the
@@ -19,13 +21,17 @@ for CLMs"; training patches in the
 ## 1. Collect rollouts
 
 Sample a group of rollouts per prompt, as in GRPO: same task, same model, same budget and
-the same pi-clm settings, one session directory per rollout. The stats file is on by default
-and is written next to the session file. For training runs set:
+the same pi-clm settings, one session directory per rollout, with `PI_CLM_STATS=on` (off by
+default). After the rollouts, write the stats files next to the session files:
 
-| setting | why |
-|---------|-----|
-| `PI_CLM_FLOPS_MODEL=27b` / `9b`, or `PI_CLM_FLOPS_PER_TOKEN` + `PI_CLM_FLOPS_PER_PAIR` | a served model whose id does not name a preset gets token counts but `cost.flops: null` |
-| `PI_CLM_STATS_STEPS=off` (optional) | drops the per-step columns when only the totals are read |
+```bash
+python docs/examples/clm_stats.py runs/*/*.jsonl
+```
+
+| option | why |
+|--------|-----|
+| `--flops-model 27b` / `9b`, or `--per-token` + `--per-pair` | a served model whose id does not name a preset gets token counts but `cost.flops: null` |
+| `--no-steps` (optional) | drops the per-step columns when only the totals are read |
 
 Both FLOP totals are always in the file: `cost.flopsPrefixMatch` and `cost.flopsServerCached`
 (`cost.flops` is whichever the headline picked). **Use `cost.flopsPrefixMatch` as the
@@ -128,8 +134,8 @@ compared in a controlled experiment here.
 
 ## 4. Script
 
-[`scripts/rl_advantage.py`](../scripts/rl_advantage.py) computes all of the above. Python,
-standard library only.
+[`docs/examples/rl_advantage.py`](examples/rl_advantage.py) computes all of the above from
+the stats files of `clm_stats.py`. Python, standard library only.
 
 Write one line per rollout into a manifest; rollouts with the same `group` are the rollouts
 of one prompt, and `reward` comes from your grader:
@@ -140,7 +146,7 @@ of one prompt, and `reward` comes from your grader:
 ```
 
 ```bash
-python scripts/rl_advantage.py --manifest rollouts.jsonl --out advantages.jsonl
+python docs/examples/rl_advantage.py --manifest rollouts.jsonl --out advantages.jsonl
 ```
 
 Options: `--w-eff` (default 0.25) and `--solved-threshold` (default 1.0; a rollout solved

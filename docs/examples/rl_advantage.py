@@ -12,7 +12,8 @@ those of docs/rl-training.md:
                                                    its group did; 0 otherwise
     A[i, t] = A_out_i + w_eff * A_eff_i * m_i[t]   m_i[t] = 1 on context-management turns
 
-c_i is the rollout's prefix-reuse FLOPs (`cost.flopsPrefixMatch` of its stats file) and
+c_i is the rollout's prefix-reuse FLOPs (`cost.flopsPrefixMatch` of its stats file, written
+from the session by docs/examples/clm_stats.py) and
 c_bar the mean over the qualifying rollouts of the group.
 
 Manifest line:
@@ -21,7 +22,7 @@ Manifest line:
 `session` is optional; relative paths are resolved against the manifest's directory.
 
 Usage:
-    python scripts/rl_advantage.py --manifest rollouts.jsonl --out advantages.jsonl
+    python docs/examples/rl_advantage.py --manifest rollouts.jsonl --out advantages.jsonl
 """
 import argparse
 import json

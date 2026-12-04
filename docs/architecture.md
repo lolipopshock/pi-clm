@@ -327,46 +327,32 @@ from the reconstructed context. The `compact prompt` setting (`PI_CLM_COMPACT_PR
 `{{mirror}}`, `{{current}}`, `{{budget}}` and `{{instructions}}` (typed instructions are
 appended when the template has no `{{instructions}}`); the file is read on every use.
 
-## 7e. Prefix-reuse FLOPs
+## 7e. Accounting records
 
-`src/flops.ts`. A `before_provider_request` handler reads the payload as sent (it never
-returns a change) and splits it into prompt units: the tool definitions and system fields
-outside the messages, then one unit per message, each keyed by a hash of its JSON. The
-`message_end` of the assistant reply supplies the provider's prompt, output and cache-hit
-counts. A trie of the unit paths of earlier requests gives the longest reused prefix; each
-trie node holds the token weight of its unit on that path, set when the node is created by
-splitting the request's newly prefilled tokens across its new units by serialized length, so
-the weights along a request's path sum to its prompt size. The request's FLOPs follow the
-paper's per-turn formula once with the prefix match and once with the server's cache hits;
-the headline source follows `PI_CLM_FLOPS_SOURCE` (configuration.md). Each request appends a
-`pi-clm-flops` entry (with the trie nodes it added and which earlier request it extended, so
-`restore` can rebuild the trie on resume and `/tree`); `agent_end` appends a
-`pi-clm-flops-summary`. The timeline attaches each record to its request by response time,
-falling back to prompt size. Pi's native compaction makes its summarization call outside the
-request hooks; `session_compact` carries its usage, which is added to the totals as a
-`kind: "compaction"` record (reused prefix 0 for the prefix match, the reported cache hits for
-the server source) and kept apart in `totals.compaction`.
-
-## 7f. Trajectory stats file
-
-`src/stats.ts`. `TrajectoryStats` keeps what the FLOPs meter does not: per-step columns
-derived from the meter's `pi-clm-flops` records, peaks, latency, and counters fed at the
-point where each event happens (accepted and rejected edits in `turn_end`, resets where a
-reset state is persisted, reminders where a budget or pressure tier fires, overflow-guard
-withholdings in the `context` hook). `document()` reads every total from the meter, so the
-file's headline equals the summary entry and the step columns sum to the meter's totals.
-Latency, send time, reminders and withholdings are stored as an optional `stats` field on
-the next measured `pi-clm-flops` record; `restore` rebuilds the document from those records
-and the `live-context-state` entries on resume and `/tree`. The write handlers are registered
-last, so each write sees what the other handlers recorded for the same event; the file is
-written atomically (temporary file and rename) and a failure is reported once and ignored.
+`src/stats.ts`, registered only with `PI_CLM_STATS=on` (`stats: true`); otherwise no hook
+exists. A `before_provider_request` handler reads the payload as sent (it never returns a
+change) and splits it into prompt units: the tool definitions and system fields outside the
+messages, then one unit per message, each keyed by a hash of its JSON. The `message_end` of
+the assistant reply supplies the provider's prompt, output and cache-hit counts. A trie of the
+unit paths of earlier requests gives the longest reused prefix; each trie node holds the token
+weight of its unit on that path, set when the node is created by splitting the request's newly
+prefilled tokens across its new units by serialized length, so the weights along a request's
+path sum to its prompt size. Each response appends a `pi-clm-stats` entry (`request`, or
+`no-usage` without a prompt count) with the counts, the reused tokens, the trie nodes it added
+and which earlier request it extended, so `restore` rebuilds the trie on resume and `/tree`;
+reminders and guard withholdings noted since the previous entry ride along. Pi's native
+compaction makes its summarization call outside the request hooks; `session_compact` carries
+its usage, recorded as a `compaction` entry. `agent_end` and `session_shutdown` append an
+`end` entry with the budget, context window and model label. The entries carry no FLOPs or
+totals: `docs/examples/clm_stats.py` computes those from the session file
+(configuration.md).
 
 ## 8. Panel
 
 `/clm` (`src/viewer.ts`, `src/timeline.ts`) opens the panel; it never enters model
 context. `/clm <page>` opens a page directly, and outside the TUI the command prints that
 page as text. `/clm status` prints three lines (next request against the budget, edits,
-changed settings), and a fourth with the prefix-reuse FLOPs once a request is counted. Four pages:
+changed settings). Four pages:
 
 - **overview** — a bar chart of the provider-reported prompt size (excluding output)
   of every request on the branch (one column per request), the budget as a dashed
@@ -448,8 +434,7 @@ src/mirror-guard.ts          classify tool calls that read or write the mirror
 src/policy.ts                conservative-mode protection and pressure tiers
 src/budget.ts                CLM budget, tiers, notice text
 src/usage.ts                 prompt-only provider usage shared by calibration and timeline
-src/flops.ts                 prefix-reuse FLOPs accounting per request and per run
-src/stats.ts                 trajectory stats file built on the FLOPs meter
+src/stats.ts                 accounting records (PI_CLM_STATS): tokens, prefix match, latency
 src/observation.ts           per-tool-result cap in the effective context
 src/overflow.ts              overflow guard: withhold the oldest tool results above the limit
 src/steering.ts              steering document loading and prompt section
