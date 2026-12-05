@@ -1,13 +1,14 @@
 name: release
 # Publishes to npm when a version tag is pushed, e.g. `git tag v0.2.0 && git push origin v0.2.0`.
-# Needs the repository secret NPM_TOKEN: an npm granular access token that may publish @lolipopshock/pi-clm.
+# No npm token: the package's settings on npmjs.com name this repository and this file
+# (release.yml) as a trusted publisher, so this workflow may publish @lolipopshock/pi-clm.
 on:
   push:
     tags:
       - 'v*'
 permissions:
   contents: read
-  id-token: write # npm provenance
+  id-token: write # npm trusted publishing (OIDC) and provenance
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -19,6 +20,8 @@ jobs:
           node-version: '22'
           cache: pnpm
           registry-url: 'https://registry.npmjs.org'
+      # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
+      - run: npm install -g npm@11
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
@@ -30,7 +33,5 @@ jobs:
             exit 1
           fi
       - name: Publish
-        # Provenance can only be generated from a public repository.
-        run: npm publish --access public ${{ !github.event.repository.private && '--provenance' || '' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        # npm authenticates this run through OIDC and adds provenance by itself.
+        run: npm publish --access public

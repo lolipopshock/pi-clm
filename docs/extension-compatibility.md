@@ -31,8 +31,8 @@ project should carry its own source change and tests.
 
 ## Validation and remaining limits
 
-The CLM regressions are tested against pinned Pi 0.85.0; real request construction was
-also checked on Pi 1.0.3 and 1.1.0. With the Henry fork and rebuilt index checkout, all
+The CLM regressions are tested against pinned Pi 1.8.0 and against Pi 0.85.0; real request
+construction was also checked on Pi 1.0.3 and 1.1.0. With the Henry fork and rebuilt index checkout, all
 24 load orders / 72 HTTP requests retained the five expected instruction markers.
 A separate real RPC fixture covered model-issued mirror compression, `/clm-compact`,
 native compaction, clone isolation, fork inheritance, tree restoration and parent-session

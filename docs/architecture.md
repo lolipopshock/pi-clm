@@ -225,25 +225,11 @@ by tens of percent relative to providers, which is why the observed count may go
 Reminders are advisory; the harness never rolls back or refuses a request and never
 re-executes a tool.
 
-## 7a. Overflow guard
+## 7a. Reply room and calibration
 
-`src/overflow.ts`. Applied in the `context` hook after the observation cap and before
-rendering, when the estimated request (system prompt + notices + effective messages)
-exceeds `min(budget − reserve, window − 4096 − reserve)`. The second ceiling exists
-because pi-ai clamps `max_tokens` to `window − estimate − 4096` (minimum 1): a request past
-it is not rejected, it returns a 1-token `length` answer.
-
-Tool results in the raw suffix (after the last accepted edit) are replaced, **oldest
-first**, one at a time, by a note of the same `toolResult` role and `toolCallId` — so
-tool-call pairing stays legal — until the estimate fits or no candidates remain. Oldest
-first is essential: the result the model just requested (typically a re-read of a withheld
-file) must stay visible, otherwise withholding becomes a loop. Each note states the tool,
-call id, approximate tokens, the limit, and the path of a file under
-`<mirror dir>/withheld/` holding the full text. Notes are cached per source message
-(identical objects across calls, never withheld again), raw history is untouched, tools
-are never re-run, and a `[CLM BUDGET] Overflow guard …` notice lists what happened. The
-model's accepted projection is never withheld from; if the estimate is still over after
-all candidates, the notice says so.
+The overflow guard (withholding the oldest tool results above the budget) was removed in
+1.2.0: Pi decides when to compact, and the model compacts first (see *Native compaction*
+below). Tool results are never withheld from the model.
 
 **Pi's `max_tokens` clamp.** pi-ai sets the request's max output tokens to
 `min(model.maxTokens, window − estimate − 4096)` with floor 1, and that estimate is taken
@@ -256,18 +242,70 @@ counts how often this happened.
 
 **Calibration.** `EstimateCalibrator` (budget.ts) records the raw estimate of every
 request sent and, when the provider reports that request's size, updates a factor
-(≥ 1, EMA, capped at 4) applied to all subsequent estimates — reminders, guard, and the
-compaction decision below. Observed undercounts of chars/4 on dense content are 1.8–2.5×.
+(≥ 1, EMA, capped at 4) applied to all subsequent estimates (the reminders and the
+size in `/clm status`). Observed undercounts of chars/4 on dense content are 1.8–2.5×.
 `PI_CLM_ESTIMATE_FACTOR` seeds the factor; it resets on session restore.
 
-**Native compaction.** Pi's threshold compaction is computed over the raw transcript
-(last provider usage plus the estimated raw trailing messages) with a 16,384-token
-reserve; on a 32k window it fires around 16k and then summarizes *raw* history, keeping
-~20k recent raw tokens — discarding the projection and re-admitting what the model had
-removed. `session_before_compact` therefore cancels every `threshold` compaction in CLM mode
-while the overflow guard enforces a budget (`auto`), or cancels all automatic compactions
-(`off`); `overflow` recovery after a provider-side failure is left to Pi in `auto`. Manual `/compact` is never cancelled; an accepted native
-compaction still resets the projection as before.
+**Native compaction.** Pi decides when to compact; pi-clm only changes what the
+compaction is. Pi fires `threshold` when the context passes its window minus
+`compaction.reserveTokens` (default 16,384), `overflow` after the provider rejects a request
+as too long (it then compacts and retries once), and `manual` for `/compact`. In `auto`:
+- `manual` and `overflow` run Pi's compaction: after an overflow the request has already
+  failed, and the model's own compaction would need one more request with the same context.
+- On `threshold`, Pi's size (`preparation.tokensBefore`: the last reply's reported prompt
+  and output plus an estimate of the messages after it) is right for pi-clm as well, unless
+  an edit was accepted after that reply: its usage then describes the old, larger context,
+  and pi-clm estimates the edited request instead (current projection, calibrated). Only in
+  that case can the event be a false alarm, cancelled silently when the estimate is under
+  the threshold. Comparing just the last reply's prompt with the threshold is not enough:
+  one large tool result after a reply under it can take the next request past the window.
+- pi-clm also applies Pi's rule itself, with Pi's numbers (`compaction.enabled`,
+  `reserveTokens`, read from Pi's settings), to each request in the `context` hook: the
+  last reply's usage plus an estimate of the messages after it, against window − reserve.
+  In a run that is one long turn Pi skips its compaction silently when the newest tool batch
+  alone exceeds its `keepRecentTokens` (nothing to summarise, so `session_before_compact`
+  never fires; seen in a benchmark run). When the rule says compact and nothing is pending,
+  the request is started as below; Pi's own event, if it comes, finds it pending.
+  **Known gap:** when one turn's tool results take the request to within the prompt plus
+  4096 tokens of the window, the prompt is not added, and Pi skips its compaction for the
+  same reason as above. Calling Pi's compaction directly does not help: `ctx.compact()` is
+  the manual `/compact`, which aborts the running agent and uses the same preparation step.
+  Only a reserve larger than one turn adds (Pi's `compaction.reserveTokens`, see
+  configuration.md) prevents that case.
+- A real `threshold` is cancelled, and from then on the `context` hook adds the
+  `/clm-compact` prompt to every request as a notice (with that request's size) until an
+  edit is accepted. Mid-run Pi checks just before the next model call, so that very request
+  carries it; after a run's last answer, the next user prompt's request does. It is not
+  sent as a message: a queued follow-up waited for the end of the run, arrived after the
+  final answer with a stale size, and piled up when Pi compacted meanwhile (found in an
+  end-to-end run against a mock vLLM).
+- If the compaction turn would not fit (Pi's size + the prompt + 4096 tokens of reply room
+  over the window), the model cannot do it: Pi's compaction runs at once.
+- While the prompt is pending, later `threshold` events are cancelled until an edit is
+  accepted; if the context is still over the threshold after it, or 4 requests pass without
+  an edit, or the next request would not fit in the window (the same check as above, on
+  every event), Pi's compaction runs, before the request instead of after a rejected one. A reply under the threshold to a request that carried an
+  edit made after the prompt clears the mark.
+- Each automatic `/clm-compact` and each fallback appends a `live-context-compaction` entry
+  `{ kind, revision, tokens, source: "pi" | "estimate", threshold, window }`, so their
+  frequency can be counted from the session file. A Pi compaction that fails (not one that
+  was cancelled) appends `{ kind: "pi-compaction-failed", revision, reason, willRetry, error,
+  window }`, always, since Pi keeps no trace of it.
+- Whenever Pi's compaction does run (a threshold handover, overflow recovery or `/compact`)
+  while an edit is in force or tool results are capped, pi-clm builds it from its own view:
+  Pi's live conversation with the saved edit applied, cut by Pi's keep-recent rule
+  (`findCutPoint`) but never inside what the edit covers, summarized by Pi's own `compact()`
+  with the session's model and auth, and returned from `session_before_compact` as the
+  compaction. Pi's own summary would cover the raw history since its last compaction, which
+  still holds everything the edits removed: in long runs many times the window, so the summary
+  request itself overflowed (22 of 25 deaths in an 830-question run). If the view cannot be
+  built or summarized, Pi summarizes the raw history as before, and pi-clm appends
+  `{ kind: "pi-compaction-raw", reason, why }`.
+
+`off` cancels every automatic compaction; `on` leaves Pi alone. An accepted native compaction
+resets the projection as before. Any compaction, the model's or Pi's, needs one more request
+with room in it, so on small windows with large tool results Pi's `compaction.reserveTokens`
+must exceed what one turn can add (about 27k tokens on a 64k window in one benchmark).
 
 ## 7b. Steering and observation cap
 
@@ -297,10 +335,11 @@ an unchanged capped block is persisted in its capped form when an edit is accept
 ## 7c. Settings
 
 `src/settings.ts` is the one table of CLM settings — budget, reserve, reminders, overflow
-guard, Pi compaction, observation cap, steering, one tool per turn, size trailer, compact
+Pi compaction, observation cap, steering, one tool per turn, size trailer, compact
 prompt — with
 each one's label, description, environment variable, formatting and parsing. Defaults come
-from the extension options (the environment at load). A change from the panel or
+from the extension options (the settings file `<agent dir>/pi-clm/settings.json`, read by
+`src/settings-file.ts`, then the environment, both at load). A change from the panel or
 `/clm config <setting> <value>` is validated, stored as a `pi-clm-settings` session entry
 holding only the values that differ from the defaults, and only then applied to the running
 hooks, so a change that cannot be saved never takes effect. Stored overrides are
@@ -326,6 +365,24 @@ from the reconstructed context. The `compact prompt` setting (`PI_CLM_COMPACT_PR
 `default` = built in) replaces the built-in text with a markdown template using
 `{{mirror}}`, `{{current}}`, `{{budget}}` and `{{instructions}}` (typed instructions are
 appended when the template has no `{{instructions}}`); the file is read on every use.
+
+## 7e. Accounting records
+
+`src/stats.ts`, registered only with `"stats": "on"` or `PI_CLM_STATS=on` (`stats: true`);
+otherwise no hook exists. A `before_provider_request` handler reads the payload as sent (it
+never returns a change) and splits it into prompt units: the tool definitions and system fields
+outside the messages, then one unit per message, each keyed by a hash of its JSON. The
+`message_end` of the assistant reply supplies the provider's prompt count. A trie of the unit
+paths of earlier requests gives the longest reused prefix; each trie node holds the token
+weight of its unit on that path, set when the node is created by splitting the request's newly
+prefilled tokens across its new units by serialized length, so the weights along a request's
+path sum to its prompt size. Each reply appends a `pi-clm-stats` entry (`v: 2`; `request`, or
+`no-usage` without a prompt count) with the reply's timestamp, the latency from the payload
+to the end of the reply, the reused tokens, the trie
+nodes it added and which earlier request it extended, so `restore` rebuilds the trie on resume
+and `/tree`. Nothing else is recorded: token counts, cached tokens, Pi's compactions and how a
+run ended are in the session file already, and `docs/examples/clm_stats.py` computes the cost
+from it (configuration.md).
 
 ## 8. Panel
 
@@ -370,7 +427,7 @@ changed settings). Four pages:
   is bounded instead (400 rows for edited messages, 60 for removed/added, 2k characters
   per line) with an explicit "diff preview truncated" row. Kept/restored rows stay one
   column. Laid-out rows are cached per width and cleared on theme invalidation.
-- **settings** — sizes (calibrated next request, last provider count), the guard limit,
+- **settings** — sizes (calibrated next request, last provider count), how compaction runs,
   the steering hash and files above a Pi `SettingsList` of the settings in §7c: `Enter`
   cycles a setting's choices or opens a text prompt (budget, reserve, compact prompt); rejected values
   show a warning and keep the value in effect; changed settings are marked `•`. The list
@@ -403,7 +460,7 @@ appears once per machine; `/clm about` puts it back in the header for the curren
 ## 10. Module map
 
 ```text
-index.ts                     entry: CLM mode + env budget policy
+index.ts                     entry: CLM mode + defaults from the settings file and environment
 src/index.ts                 Pi lifecycle: hooks, commands, tools, notices
 src/context-document.ts      render / parse / apply, role lowering, tool-group repair
 src/projection.ts            digests, prefix validation, suffix rebasing, resume recovery
@@ -414,14 +471,15 @@ src/mirror-guard.ts          classify tool calls that read or write the mirror
 src/policy.ts                conservative-mode protection and pressure tiers
 src/budget.ts                CLM budget, tiers, notice text
 src/usage.ts                 prompt-only provider usage shared by calibration and timeline
+src/stats.ts                 accounting records ("stats" / PI_CLM_STATS): reused prefix and latency per reply
 src/observation.ts           per-tool-result cap in the effective context
-src/overflow.ts              overflow guard: withhold the oldest tool results above the limit
 src/steering.ts              steering document loading and prompt section
 steering/                    shipped steering documents (house-brief.md)
 src/presentation.ts          status text and system-prompt guidance
 src/timeline.ts              context-size timeline model and ASCII chart
 src/viewer.ts                /clm panel pages
 src/settings.ts              CLM settings table, overrides, parsing
+src/settings-file.ts         defaults from <agent dir>/pi-clm/settings.json
 src/compact.ts               /clm-compact prompt and template loading
 src/skills/live-context/     conservative-mode editing recipes (not loaded in CLM mode)
 src/__tests__/               unit and lifecycle tests

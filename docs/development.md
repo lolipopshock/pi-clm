@@ -36,8 +36,9 @@ session entry types.
    ```
 
 3. The `release` workflow runs the typecheck and tests, refuses a tag that does not match
-   `package.json`, and publishes to npm. It needs the repository secret `NPM_TOKEN`, an
-   npm token allowed to publish `@lolipopshock/pi-clm`.
+   `package.json`, and publishes to npm. It uses no token: on npmjs.com the package
+   names this repository and `release.yml` as a trusted publisher, which is what allows the
+   workflow to publish `@lolipopshock/pi-clm`.
 
 Users then install with `pi install npm:@lolipopshock/pi-clm`; the tarball is the TypeScript sources
 (Pi loads them directly), the bundled steering brief and the docs.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { after, describe, test } from "node:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -20,6 +20,11 @@ import {
 } from "../projection.ts";
 import { LIVE_CONTEXT_STATE } from "../state.ts";
 import type { LiveContextMessage } from "../types.ts";
+
+// The entry point reads `<agent dir>/pi-clm/settings.json`; keep the developer's own file out of these tests.
+const TEST_AGENT_DIR = await mkdtemp(join(tmpdir(), "pi-clm-test-agent-"));
+process.env.PI_CODING_AGENT_DIR = TEST_AGENT_DIR;
+after(() => rm(TEST_AGENT_DIR, { recursive: true, force: true }));
 
 type Handler = (event: any, ctx: any) => any;
 
@@ -173,7 +178,9 @@ function responsesInput(messages: LiveContextMessage[]): string[] {
 		continuityModel,
 		{ messages: convertToLlm(messages as AgentMessage[]) } as Parameters<typeof convertResponsesMessages>[1],
 		new Set(["openai-codex"]),
-		{ includeSystemPrompt: false },
+		// Pi 0.85 needs the option to leave out the system prompt; Pi 1.x has no such option and
+		// sends none when the context has none (as here).
+		{ includeSystemPrompt: false } as Parameters<typeof convertResponsesMessages>[3],
 	).map((item) => JSON.stringify(item));
 }
 
@@ -183,6 +190,9 @@ function compactSecondTurn(document: string): string {
 		"$1Investigation complete: parser.ts is the only relevant file.",
 	);
 }
+
+/** Pi's default compaction settings, so the tests do not depend on the developer's own Pi settings. */
+const PI_COMPACTION = { enabled: true, reserveTokens: 16_384 };
 
 describe("live-context extension lifecycle", () => {
 	test("applies a mirror edit as a non-destructive projection on the next context call", async () => {
@@ -1530,43 +1540,6 @@ describe("pi-clm entry point", () => {
 			assert.match(harness.notifications.at(-1)!, /⚠ steering document not loaded/);
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
-	test("CLM: overflow guard withholds the oldest tool results of the raw suffix and the mirror shows the notes", async () => {
-		const harness = createHarness();
-		liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 3000, reserve: 500, remindAtFractions: [] , remindAtReserve: false } });
-		harness.ctx.model = { contextWindow: 100_000 };
-		harness.ctx.getSystemPrompt = () => "";
-		await emit(harness, "session_start", { reason: "startup" });
-		try {
-			const before = await emit(harness, "before_agent_start", { systemPrompt: "" });
-			const path = before[0].systemPrompt.match(/mirrored at `([^`]+)`/)[1];
-			const big = (id: string) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "z".repeat(8000) }], isError: false, timestamp: 3 }) as LiveContextMessage;
-			const raw: LiveContextMessage[] = [
-				{ role: "user", content: "read all", timestamp: 1 },
-				{ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }, { type: "toolCall", id: "c2", name: "read", arguments: {} }, { type: "toolCall", id: "c3", name: "read", arguments: {} }], api: "t", provider: "t", model: "t", usage: { cost: { total: 0 } }, stopReason: "toolUse", timestamp: 2 },
-				big("c1"), big("c2"), big("c3"),
-			];
-			const result = await emit(harness, "context", { messages: raw });
-			const sent = result[0].messages;
-			const tools = sent.filter((m: any) => m.role === "toolResult");
-			assert.equal(tools.length, 3, "tool-call pairing intact");
-			const notes = tools.filter((m: any) => JSON.stringify(m.content).includes("[pi-clm overflow guard]"));
-			assert.ok(notes.length >= 2 && notes.length <= 3, `expected oldest results withheld, got ${notes.length}`);
-			assert.ok(JSON.stringify(tools[2].content).includes("[pi-clm overflow guard]") === (notes.length === 3), "newest result is withheld last");
-			const notice = sent.find((m: any) => typeof m.content === "string" && m.content.startsWith("[CLM BUDGET] Overflow guard"));
-			assert.ok(notice, "overflow notice present");
-			assert.match(notice.content, /withheld from your context/);
-			const mirror = await readFile(path, "utf8");
-			assert.match(mirror, /\[pi-clm overflow guard\] read#c1 \(~[\d,]+ tok\) withheld over budget/);
-			assert.match(notice.content, /read#c1/);
-			// Saved file path is under the mirror directory and holds the full text.
-			const file = JSON.stringify(sent).match(/Full text: ([^\s"\\]+\.txt)/)?.[1];
-			assert.ok(file, "note points at a saved file");
-			assert.equal((await readFile(file!, "utf8")).length, 8000);
-			// Raw history untouched.
-			assert.equal((raw[4]!.content as { text: string }[])[0]!.text.length, 8000);
-			assert.match(await clmSettingsText(harness), /Guard +withholds the oldest tool results above 2\.5k/);
-		} finally { await emit(harness, "session_shutdown", {}); }
-	});
 	test("CLM: generated output does not inflate prompt calibration or cross a budget tier", async () => {
 		const harness = createHarness();
 		liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 1000, reserve: 100, remindAtFractions: [0.5] } });
@@ -1587,7 +1560,7 @@ describe("pi-clm entry point", () => {
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 
-	test("CLM: provider counts calibrate the estimator and the guard withholds more; threshold compaction is cancelled while the context fits", async () => {
+	test("CLM: provider counts calibrate the estimator; a threshold compaction is cancelled when an edit brought the context under it", async () => {
 		const harness = createHarness();
 		liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 6000, reserve: 1000, remindAtFractions: [], remindAtReserve: false } });
 		harness.ctx.model = { contextWindow: 100_000 };
@@ -1596,28 +1569,399 @@ describe("pi-clm entry point", () => {
 		try {
 			const big = (id: string) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "q".repeat(4000) }], isError: false, timestamp: 3 }) as LiveContextMessage;
 			const call = (ids: string[]) => ({ role: "assistant", content: ids.map((id) => ({ type: "toolCall", id, name: "read", arguments: {} })), api: "t", provider: "t", model: "t", usage: { cost: { total: 0 } }, stopReason: "toolUse", timestamp: 2 }) as LiveContextMessage;
-			// Turn 1: four 1k-token results, raw estimate ~4k < 5k limit → nothing withheld.
 			const raw1: LiveContextMessage[] = [{ role: "user", content: "go", timestamp: 1 }, call(["a", "b", "c", "d"]), big("a"), big("b"), big("c"), big("d")];
-			const first = await emit(harness, "context", { messages: raw1 });
-			assert.equal(first[0].messages.filter((m: any) => JSON.stringify(m.content).includes("overflow guard")).length, 0);
+			await emit(harness, "context", { messages: raw1 });
 			// The provider reports that request at 2.5× our estimate.
 			const answer = { role: "assistant", content: [{ type: "text", text: "ok" }], api: "t", provider: "t", model: "t", usage: { input: 10_000, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10_005, cost: { total: 0 } }, stopReason: "stop", timestamp: 4 } as LiveContextMessage;
 			const raw2: LiveContextMessage[] = [...raw1, answer, { role: "user", content: "more", timestamp: 5 }];
 			const second = await emit(harness, "context", { messages: raw2 });
-			// Same content, now calibrated (~2.5×): ~10k > 5k limit → results are withheld.
-			const withheld = second[0].messages.filter((m: any) => JSON.stringify(m.content).includes("[pi-clm overflow guard]")).length;
-			assert.ok(withheld >= 2, `expected calibrated guard to withhold, got ${withheld}`);
+			// Tool results are never withheld any more: the model sees them all (#39).
+			assert.equal(second[0].messages.filter((m: any) => m.role === "toolResult").length, 4);
 			const details = await clmSettingsText(harness);
 			assert.match(details, /estimate ×2\.\d\d, calibrated from 1 provider count\n/);
-			assert.match(details, /Pi's automatic compaction paused/);
+			assert.match(details, /Compact +at Pi's threshold the model compacts first/);
 			assert.match(details, /Pi compaction +auto/);
-			// Pi wants to compact on its raw-history threshold; the effective context fits → cancelled.
-			const cancelled = await emit(harness, "session_before_compact", { reason: "threshold", willRetry: false, preparation: {}, branchEntries: [] });
+			// The model has edited since the last reply, so Pi's size (from that reply) is stale; the
+			// edited request is estimated, it is under Pi's threshold, and the event is a false alarm.
+			await harness.commands.get("clm").handler("reset", harness.ctx);
+			const notices = harness.notifications.length;
+			const cancelled = await emit(harness, "session_before_compact", {
+				reason: "threshold",
+				willRetry: false,
+				preparation: { settings: { reserveTokens: 16_384 }, tokensBefore: 150_000 },
+				branchEntries: [{ type: "message", message: { role: "assistant", stopReason: "stop", usage: { input: 5_000, output: 10, cacheRead: 0, cacheWrite: 0 } } }],
+			});
 			assert.deepEqual(cancelled[0], { cancel: true });
-			assert.match(harness.notifications.at(-1)!, /cancelled Pi's threshold compaction/);
+			assert.equal(harness.notifications.length, notices, "a false alarm is cancelled silently");
 			// Manual and overflow compactions are left alone.
 			assert.equal((await emit(harness, "session_before_compact", { reason: "manual", willRetry: false }))[0], undefined);
 			assert.equal((await emit(harness, "session_before_compact", { reason: "overflow", willRetry: true }))[0], undefined);
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
+	for (const stopReason of ["error", "length"] as const) test(`CLM: after an edit, Pi's threshold event never estimates the raw history when the session file keeps a reply Pi dropped (${stopReason}; q53)`, async () => {
+		// Pi drops a retried failed reply from its live conversation but keeps it in the session
+		// file. As in q53 (a length stop at the window, Pi's overflow recovery, its retry), the
+		// failure lies inside the history a later edit was made against: the saved edit does not
+		// apply to the file's messages as they are.
+		const big = (id: string) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: `${id}:` + "z".repeat(120_000) }], isError: false, timestamp: 3 }) as LiveContextMessage;
+		const call = (id: string, input: number) => ({
+			role: "assistant", content: [{ type: "toolCall", id, name: "read", arguments: {} }], api: "t", provider: "t", model: "t",
+			usage: { input, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: input + 10, cost: { total: 0 } }, stopReason: "toolUse", timestamp: 2,
+		}) as LiveContextMessage;
+		const failed = { role: "assistant", content: [], api: "t", provider: "t", model: "t", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } }, stopReason, ...(stopReason === "error" ? { errorMessage: "503" } : {}), timestamp: 4 } as LiveContextMessage;
+		const user: LiveContextMessage = { role: "user", content: "Count the lines.", timestamp: 1 };
+		const live = [user, call("a", 1_000), big("a"), call("b", 16_000), big("b")];
+		const file = [user, live[1]!, live[2]!, failed, live[3]!, live[4]!];
+		const harness = createHarness(file.map((message, index) => ({ type: "message", id: `m${index + 1}`, parentId: index ? `m${index}` : null, message })));
+		harness.ctx.sessionManager.getLeafId = () => harness.branch.at(-1)?.id ?? null;
+		harness.ctx.mode = "rpc";
+		harness.ctx.model = { contextWindow: 65_536 };
+		harness.ctx.getSystemPrompt = () => "";
+		liveContextExtension(harness.pi, { editingMode: "clm", piCompactionSettings: PI_COMPACTION });
+		await emit(harness, "session_start", { reason: "startup" });
+		try {
+			const prompt = (await emit(harness, "before_agent_start", { systemPrompt: "base" }))[0].systemPrompt;
+			const path = prompt.match(/mirrored at `([^`]+)`/)[1];
+			await emit(harness, "context", { messages: live });
+			// The model replaces both large results with a note: the edited request is small.
+			const mirror = await readFile(path, "utf8");
+			await writeFile(path, mirror.replace(`a:${"z".repeat(120_000)}`, "a: 120 lines").replace(`b:${"z".repeat(120_000)}`, "b: 80 lines"));
+			await emit(harness, "turn_end", {});
+			assert.equal(harness.branch.filter((entry) => entry.customType === LIVE_CONTEXT_STATE).at(-1).data.lastOutcome.kind, "applied");
+
+			// Pi's size is the last reply's (stale after the edit) plus the result after it.
+			const result = await emit(harness, "session_before_compact", {
+				reason: "threshold", willRetry: false,
+				preparation: { settings: { reserveTokens: 16_384 }, tokensBefore: 50_000 },
+				branchEntries: [],
+			});
+			assert.deepEqual(result[0], { cancel: true }, "the edited request is under the threshold: a false alarm");
+			assert.deepEqual(harness.branch.filter((entry) => entry.customType === "live-context-compaction").map((entry) => entry.data), [], "no compaction recorded");
+
+			// When neither Pi's live conversation nor the file can be placed (here the file no longer
+			// holds the hook's last message, and the task itself differs), Pi's own size is used,
+			// never the raw history.
+			harness.branch[0].message = { ...user, content: "A different task." };
+			harness.branch[5].message = { ...big("b"), timestamp: 7 };
+			await emit(harness, "session_before_compact", {
+				reason: "threshold", willRetry: false,
+				preparation: { settings: { reserveTokens: 16_384 }, tokensBefore: 50_000 },
+				branchEntries: [],
+			});
+			const recorded = harness.branch.filter((entry) => entry.customType === "live-context-compaction").map((entry) => entry.data);
+			assert.deepEqual(recorded.map((entry) => [entry.kind, entry.source, entry.tokens]), [["clm-compact", "pi", 50_000]]);
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
+	test("CLM: Pi's compaction summarizes the edited view, not the raw history, and keeps nothing the edit removed (830-run deaths)", async () => {
+		// The raw history is several times the window; the model's edits made the view small.
+		const huge = (id: string) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: `${id}:` + "z".repeat(400_000) }], isError: false, timestamp: 10 }) as LiveContextMessage;
+		const call = (id: string, at: number) => ({
+			role: "assistant", content: [{ type: "toolCall", id, name: "read", arguments: {} }], api: "t", provider: "t", model: "t",
+			usage: { input: 30_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 30_010, cost: { total: 0 } }, stopReason: "toolUse", timestamp: at,
+		}) as LiveContextMessage;
+		const small = (id: string, at: number) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: `${id}: 12 lines` }], isError: false, timestamp: at }) as LiveContextMessage;
+		const user: LiveContextMessage = { role: "user", content: "Find the parser bug.", timestamp: 1 };
+		const edited = [user, call("a", 2), { ...huge("a"), timestamp: 3 }, call("b", 4), { ...huge("b"), timestamp: 5 }];
+		const after = [call("c", 6), small("c", 7)]; // the turn after the edit, kept raw
+		const make = (summarize?: any) => {
+			const harness = createHarness([...edited, ...after].map((message, index) => ({ type: "message", id: `m${index + 1}`, parentId: index ? `m${index}` : null, message })));
+			harness.ctx.sessionManager.getLeafId = () => harness.branch.at(-1)?.id ?? null;
+			harness.ctx.mode = "rpc";
+			harness.ctx.model = { contextWindow: 65_536 };
+			harness.ctx.getSystemPrompt = () => "";
+			liveContextExtension(harness.pi, { editingMode: "clm", piCompactionSettings: PI_COMPACTION, ...(summarize ? { summarizeCompaction: summarize } : {}) });
+			return harness;
+		};
+		const editBigResults = async (harness: Harness) => {
+			await emit(harness, "session_start", { reason: "startup" });
+			const prompt = (await emit(harness, "before_agent_start", { systemPrompt: "base" }))[0].systemPrompt;
+			const path = prompt.match(/mirrored at `([^`]+)`/)[1];
+			await emit(harness, "context", { messages: edited });
+			const mirror = await readFile(path, "utf8");
+			await writeFile(path, mirror.replace(`a:${"z".repeat(400_000)}`, "a: 120 lines").replace(`b:${"z".repeat(400_000)}`, "b: 80 lines"));
+			await emit(harness, "turn_end", {});
+			assert.equal(harness.branch.filter((entry) => entry.customType === LIVE_CONTEXT_STATE).at(-1).data.lastOutcome.kind, "applied");
+			await emit(harness, "context", { messages: [...edited, ...after] }); // the request after the edit
+		};
+		const compactEvent = (harness: Harness, reason: string, tokensBefore: number, messagesToSummarize: unknown[] = edited) => ({
+			type: "session_before_compact", reason, willRetry: reason === "overflow",
+			...(reason === "manual" ? { customInstructions: "focus on the parser" } : {}),
+			preparation: { firstKeptEntryId: "m2", messagesToSummarize, turnPrefixMessages: [], isSplitTurn: false, tokensBefore, fileOps: { read: new Set(), written: new Set(), edited: new Set() }, settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 } },
+			branchEntries: [...harness.branch],
+			signal: new AbortController().signal,
+		});
+
+		for (const reason of ["overflow", "threshold", "manual"]) {
+			const calls: any[] = [];
+			const callOptions: any[] = [];
+			const details = { readFiles: ["/w/parser.ts"], modifiedFiles: [] };
+			const harness = make(async (preparation: any, _ctx: unknown, options: any) => {
+				calls.push(preparation);
+				callOptions.push(options);
+				return { summary: "The parser bug is in tokenize().", firstKeptEntryId: "ignored", tokensBefore: 0, details, usage: { input: 900, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 950 } };
+			});
+			try {
+				await editBigResults(harness);
+				// At the threshold Pi's size (64k) leaves no room for the model to compact: handover.
+				const result = (await emit(harness, "session_before_compact", compactEvent(harness, reason, 64_000)))[0];
+				assert.equal(calls.length, 1, reason);
+				const summarized = JSON.stringify(calls[0].messagesToSummarize);
+				assert.ok(summarized.length < 5_000, `${reason}: the summary request carries the edited view (${summarized.length} chars), not 800k of raw history`);
+				assert.match(summarized, /a: 120 lines/);
+				assert.equal(calls[0].previousSummary, undefined);
+				assert.equal(callOptions[0].customInstructions, reason === "manual" ? "focus on the parser" : undefined, "a /compact argument is passed on");
+				// Kept from the first message after the edit's source (m6), never inside it; the size
+				// is the view's, not the raw history's; compact()'s details are kept.
+				const { tokensBefore, ...rest } = result.compaction;
+				assert.deepEqual(rest, { summary: "The parser bug is in tokenize().", firstKeptEntryId: "m6", details, usage: { input: 900, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 950 } });
+				assert.ok(tokensBefore > 0 && tokensBefore < 2_000, `${reason}: tokensBefore ${tokensBefore} is the view's size`);
+				const recorded = harness.branch.filter((entry) => entry.customType === "live-context-compaction").map((entry) => entry.data).filter((entry) => entry.kind === "pi-compaction-view");
+				assert.deepEqual(recorded.map((entry) => [entry.reason, entry.keptFrom, entry.tokensBefore, entry.rawTokensBefore]), [[reason, "m6", tokensBefore, 64_000]], "the success is recorded");
+				// Pi stores it; pi-clm's projection resets as with any Pi compaction.
+				await emit(harness, "session_compact", { compactionEntry: { usage: {} }, reason, fromExtension: true, willRetry: false });
+				const state = harness.branch.filter((entry) => entry.customType === LIVE_CONTEXT_STATE).at(-1).data;
+				assert.equal(state.checkpoint, undefined, `${reason}: the saved edit is reset`);
+			} finally { await emit(harness, "session_shutdown", {}); }
+		}
+
+		// A failing summary: Pi summarizes the raw history only if that request can fit; a raw
+		// history larger than the window would certainly fail, so the compaction is cancelled.
+		// Recorded either way.
+		for (const [toSummarize, expected, outcome] of [[edited, { cancel: true }, "cancelled"], [[user], undefined, "pi-summarizes-raw"]] as const) {
+			const failing = make(async () => { throw new Error("401 no key"); });
+			try {
+				await editBigResults(failing);
+				const result = (await emit(failing, "session_before_compact", compactEvent(failing, "overflow", 64_000, [...toSummarize])))[0];
+				assert.deepEqual(result, expected);
+				const recorded = failing.branch.filter((entry) => entry.customType === "live-context-compaction").map((entry) => entry.data);
+				assert.deepEqual(recorded.map((entry) => [entry.kind, entry.reason, entry.why, entry.outcome]), [["pi-compaction-raw", "overflow", "the summary failed: 401 no key", outcome]]);
+			} finally { await emit(failing, "session_shutdown", {}); }
+		}
+
+		// Without an edit (and no cap), pi-clm's view is the raw history: Pi compacts as before.
+		const untouched: any[] = [];
+		const plain = make(async (preparation: any) => { untouched.push(preparation); return { summary: "x", firstKeptEntryId: "m1", tokensBefore: 0 }; });
+		try {
+			await emit(plain, "session_start", { reason: "startup" });
+			await emit(plain, "context", { messages: [...edited, ...after] });
+			assert.equal((await emit(plain, "session_before_compact", compactEvent(plain, "overflow", 64_000)))[0], undefined);
+			assert.equal(untouched.length, 0);
+		} finally { await emit(plain, "session_shutdown", {}); }
+	});
+
+	test("CLM: the edited-view compaction never keeps a tool result whose call it summarized (edit, then only tool results; or nothing after the edit)", async () => {
+		const huge = { role: "toolResult", toolCallId: "a", toolName: "read", content: [{ type: "text", text: "a:" + "z".repeat(400_000) }], isError: false, timestamp: 3 } as LiveContextMessage;
+		const call = (id: string, at: number) => ({
+			role: "assistant", content: [{ type: "toolCall", id, name: "read", arguments: {} }], api: "t", provider: "t", model: "t",
+			usage: { input: 30_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 30_010, cost: { total: 0 } }, stopReason: "toolUse", timestamp: at,
+		}) as LiveContextMessage;
+		const result = (id: string, at: number) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: `${id}: 12 lines` }], isError: false, timestamp: at }) as LiveContextMessage;
+		const user: LiveContextMessage = { role: "user", content: "Find the parser bug.", timestamp: 1 };
+		const conversation = [user, call("a", 2), huge, call("b", 4), result("b", 5), result("c", 6)];
+		// seen: what the context hook received for the request whose turn made the edit.
+		for (const [label, seen] of [["only tool results after the edit", conversation.slice(0, 5)], ["nothing after the edit", conversation]] as const) {
+			const calls: any[] = [];
+			const harness = createHarness(conversation.map((message, index) => ({ type: "message", id: `m${index + 1}`, parentId: index ? `m${index}` : null, message })));
+			harness.ctx.sessionManager.getLeafId = () => harness.branch.at(-1)?.id ?? null;
+			harness.ctx.mode = "rpc";
+			harness.ctx.model = { contextWindow: 65_536 };
+			harness.ctx.getSystemPrompt = () => "";
+			liveContextExtension(harness.pi, {
+				editingMode: "clm", piCompactionSettings: PI_COMPACTION,
+				summarizeCompaction: async (preparation: any) => { calls.push(preparation); return { summary: "s", firstKeptEntryId: "x", tokensBefore: 0 }; },
+			});
+			await emit(harness, "session_start", { reason: "startup" });
+			try {
+				const prompt = (await emit(harness, "before_agent_start", { systemPrompt: "base" }))[0].systemPrompt;
+				const path = prompt.match(/mirrored at `([^`]+)`/)[1];
+				await emit(harness, "context", { messages: [...seen] });
+				const mirror = await readFile(path, "utf8");
+				await writeFile(path, mirror.replace(`a:${"z".repeat(400_000)}`, "a: 120 lines"));
+				await emit(harness, "turn_end", {});
+				const compaction = (await emit(harness, "session_before_compact", {
+					type: "session_before_compact", reason: "overflow", willRetry: true,
+					preparation: { firstKeptEntryId: "m2", messagesToSummarize: conversation, turnPrefixMessages: [], isSplitTurn: false, tokensBefore: 120_000, fileOps: { read: new Set(), written: new Set(), edited: new Set() }, settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 } },
+					branchEntries: [...harness.branch.filter((entry) => entry.type === "message")],
+					signal: new AbortController().signal,
+				}))[0].compaction;
+				assert.equal(calls.length, 1, label);
+				// Everything is summarized, the last tool result included, and nothing visible is kept.
+				assert.equal(calls[0].messagesToSummarize.at(-1).timestamp, 6, `${label}: the last message is summarized`);
+				const kept = harness.branch.slice(harness.branch.findIndex((entry) => entry.id === compaction.firstKeptEntryId));
+				assert.ok(kept.length > 0, `${label}: keeps from an entry on the branch`);
+				assert.deepEqual(kept.filter((entry) => entry.type === "message"), [], `${label}: no message is kept, so no orphan tool result`);
+			} finally { await emit(harness, "session_shutdown", {}); }
+		}
+	});
+
+	test("CLM: at Pi's threshold the model compacts its own context first, and Pi's compaction is the fallback", async () => {
+		const harness = createHarness();
+		liveContextExtension(harness.pi, { editingMode: "clm", piCompactionSettings: PI_COMPACTION });
+		// Rulin's setting: a 64k window and Pi's default reserve, so the threshold is 49,152.
+		harness.ctx.model = { contextWindow: 65_536 };
+		harness.ctx.getSystemPrompt = () => "";
+		await emit(harness, "session_start", { reason: "startup" });
+		const reply = (input: number): LiveContextMessage => ({
+			role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop", timestamp: 2,
+			usage: { input, output: 10, cacheRead: 0, cacheWrite: 0 },
+		} as LiveContextMessage);
+		// Pi's own size: the last reply's usage plus an estimate of what came after it.
+		const threshold = (piSize: number, lastInput = piSize) => emit(harness, "session_before_compact", {
+			reason: "threshold",
+			willRetry: false,
+			preparation: { settings: { reserveTokens: 16_384 }, tokensBefore: piSize },
+			branchEntries: [{ type: "message", message: reply(lastInput) }],
+		});
+		const recorded = () => harness.branch.filter((entry) => entry.customType === "live-context-compaction").map((entry) => entry.data.kind);
+		const request = async (input: number) =>
+			(await emit(harness, "context", { messages: [{ role: "user", content: "task", timestamp: 1 }, reply(input)] }))[0].messages as any[];
+		const asked = (messages: any[]) => messages.filter((m) => typeof m.content === "string" && /Compact your live context now/.test(m.content));
+		try {
+			await request(40_000);
+			// Review row 1: the last reply was 45k + 2k, then a 22k tool result. No edit since that
+			// reply, so Pi's ~69k is right; it is over the window, so a compaction turn could not be
+			// sent either. Pi's compaction runs at once, and that is recorded.
+			assert.equal((await threshold(69_000, 45_000))[0], undefined);
+			assert.equal(asked(await request(20_000)).length, 0);
+			assert.deepEqual(recorded(), ["pi-compaction"]);
+
+			// The last reply was under the threshold, but what came after it is not, and nothing was
+			// edited: no false alarm. Nothing is sent as a message; the next request carries the prompt.
+			assert.deepEqual((await threshold(52_000, 40_000))[0], { cancel: true });
+			assert.equal(harness.sentUserMessages.length, 0, "no message queued in Pi");
+			const next = await request(52_000);
+			assert.equal(asked(next).length, 1);
+			assert.match(asked(next)[0].content, /sent this automatically[\s\S]*above 49,152 tokens|above 49\.2k tokens/);
+			assert.deepEqual(recorded(), ["pi-compaction", "clm-compact"]);
+			const entry = harness.branch.filter((item) => item.customType === "live-context-compaction").at(-1)!.data;
+			assert.deepEqual([entry.tokens, entry.source, entry.threshold, entry.window], [52_000, "pi", 49_152, 65_536]);
+
+			// While the model works on it (no accepted edit yet), every request asks, once, and Pi's
+			// compaction stays cancelled.
+			assert.deepEqual((await threshold(53_000))[0], { cancel: true });
+			assert.equal(asked(await request(53_000)).length, 1);
+			assert.deepEqual(recorded(), ["pi-compaction", "clm-compact"], "asked once, not recorded again");
+			// The model never edits: after the patience (4 requests) Pi's compaction runs.
+			for (let index = 0; index < 2; index++) await request(53_000);
+			assert.equal((await threshold(53_000))[0], undefined);
+			assert.deepEqual(recorded(), ["pi-compaction", "clm-compact", "pi-compaction"]);
+			// The model ignores the prompt and the context keeps growing: as soon as the next request
+			// would not fit, Pi compacts before sending it, not after a rejected request.
+			await emit(harness, "session_compact", { compactionEntry: { id: "c0" }, fromExtension: false });
+			await request(40_000);
+			assert.deepEqual((await threshold(52_000, 40_000))[0], { cancel: true });
+			assert.equal(asked(await request(52_000)).length, 1);
+			assert.equal((await threshold(63_000))[0], undefined, "one more turn would pass the window");
+			assert.deepEqual(recorded(), ["pi-compaction", "clm-compact", "pi-compaction", "clm-compact", "pi-compaction"]);
+			// Pi's compaction ends the request: nothing is left over to arrive later.
+			await emit(harness, "session_compact", { compactionEntry: { id: "c1" }, fromExtension: false });
+			assert.equal(asked(await request(10_000)).length, 0);
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
+	test("CLM: an edit since the last reply is measured, not Pi's stale size; the request stops once the edit is in", async () => {
+		const harness = createHarness();
+		liveContextExtension(harness.pi, { editingMode: "clm", piCompactionSettings: PI_COMPACTION });
+		harness.ctx.model = { contextWindow: 65_536 };
+		harness.ctx.getSystemPrompt = () => "";
+		await emit(harness, "session_start", { reason: "startup" });
+		const reply = (input: number): LiveContextMessage => ({
+			role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop", timestamp: 2,
+			usage: { input, output: 10, cacheRead: 0, cacheWrite: 0 },
+		} as LiveContextMessage);
+		const threshold = (piSize: number) => emit(harness, "session_before_compact", {
+			reason: "threshold",
+			willRetry: false,
+			preparation: { settings: { reserveTokens: 16_384 }, tokensBefore: piSize },
+			branchEntries: [{ type: "message", message: reply(piSize) }],
+		});
+		const recorded = () => harness.branch.filter((entry) => entry.customType === "live-context-compaction").map((entry) => entry.data.kind);
+		const request = async (input: number) =>
+			(await emit(harness, "context", { messages: [{ role: "user", content: "task", timestamp: 1 }, reply(input)] }))[0].messages as any[];
+		const asked = (messages: any[]) => messages.filter((m) => typeof m.content === "string" && /Compact your live context now/.test(m.content));
+		const edit = () => harness.commands.get("clm").handler("reset", harness.ctx);
+		try {
+			// After the final answer of a run: Pi's compaction is cancelled and no run is started;
+			// the next user prompt's request carries the prompt.
+			await request(50_000);
+			assert.deepEqual((await threshold(50_000))[0], { cancel: true });
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			assert.equal(harness.sentUserMessages.length, 0);
+			assert.equal(asked(await request(50_000)).length, 1);
+
+			// The model edits: the request stops at once. Pi still measures the pre-edit reply;
+			// pi-clm estimates the edited request (small here) and cancels as a false alarm.
+			await edit();
+			assert.deepEqual((await threshold(50_500))[0], { cancel: true });
+			assert.equal(asked(await request(50_000)).length, 0);
+			assert.deepEqual(recorded(), ["clm-compact"]);
+
+			// A reply under the threshold to a request that carried the edit clears the mark, so a
+			// later real event asks again.
+			await request(20_000);
+			await request(50_000);
+			assert.deepEqual((await threshold(50_000))[0], { cancel: true });
+			assert.equal(asked(await request(50_000)).length, 1);
+			assert.deepEqual(recorded(), ["clm-compact", "clm-compact"]);
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
+	test("CLM: Pi's threshold rule is applied to each request, so the model is asked even when Pi skips its event", async () => {
+		const harness = createHarness();
+		liveContextExtension(harness.pi, { editingMode: "clm", piCompactionSettings: PI_COMPACTION });
+		harness.ctx.model = { contextWindow: 65_536 };
+		harness.ctx.getSystemPrompt = () => "";
+		await emit(harness, "session_start", { reason: "startup" });
+		const asked = (messages: any[]) => messages.filter((m) => typeof m.content === "string" && /Compact your live context now/.test(m.content));
+		const recorded = () => harness.branch.filter((entry) => entry.customType === "live-context-compaction").map((entry) => entry.data);
+		const call = (ids: string[], input: number) => ({
+			role: "assistant", content: ids.map((id) => ({ type: "toolCall", id, name: "search", arguments: {} })),
+			api: "t", provider: "t", model: "t", stopReason: "toolUse", timestamp: 2,
+			usage: { input, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: input + 10, cost: { total: 0 } },
+		}) as LiveContextMessage;
+		const result = (id: string, characters: number) =>
+			({ role: "toolResult", toolCallId: id, toolName: "search", content: [{ type: "text", text: "r".repeat(characters) }], isError: false, timestamp: 3 }) as LiveContextMessage;
+		try {
+			// q120: the last reply reported 36,519; three search results add ~21k tokens. Pi's own
+			// rule says compact (57.7k > 49,152), but Pi finds nothing to summarise in the batch and
+			// fires no event. The request itself carries the prompt.
+			const sent = (await emit(harness, "context", { messages: [
+				{ role: "user", content: "question", timestamp: 1 },
+				call(["a", "b", "c"], 36_519), result("a", 28_000), result("b", 28_000), result("c", 28_640),
+			] }))[0].messages as any[];
+			assert.equal(asked(sent).length, 1);
+			assert.deepEqual(recorded().map((entry) => [entry.kind, entry.source, entry.threshold]), [["clm-compact", "pi", 49_152]]);
+			assert.ok(recorded()[0].tokens > 49_152 && recorded()[0].tokens < 60_000, String(recorded()[0].tokens));
+			// Pi's own event, if it does come, finds the request pending and keeps its compaction cancelled.
+			const event = await emit(harness, "session_before_compact", {
+				reason: "threshold", willRetry: false,
+				preparation: { settings: { reserveTokens: 16_384 }, tokensBefore: 57_700 },
+				branchEntries: [],
+			});
+			assert.deepEqual(event[0], { cancel: true });
+			assert.equal(recorded().length, 1, "not asked twice");
+
+			// A failed Pi compaction is recorded, always; a cancelled one is not.
+			await emit(harness, "session_compact_failed", { type: "session_compact_failed", reason: "threshold", aborted: true, willRetry: false, fromExtension: true });
+			await emit(harness, "session_compact_failed", { type: "session_compact_failed", reason: "overflow", aborted: false, willRetry: true, fromExtension: false, errorMessage: "400 maximum context length is 65536 tokens" });
+			const failed = recorded().slice(1);
+			assert.equal(failed.length, 1);
+			assert.deepEqual([failed[0].kind, failed[0].reason, failed[0].willRetry, failed[0].error, failed[0].window], ["pi-compaction-failed", "overflow", true, "400 maximum context length is 65536 tokens", 65_536]);
+
+			// Under Pi's rule nothing happens, and with Pi's compaction disabled neither does pi-clm.
+			const quiet = createHarness();
+			liveContextExtension(quiet.pi, { editingMode: "clm", piCompactionSettings: { enabled: false, reserveTokens: 16_384 } });
+			quiet.ctx.model = { contextWindow: 65_536 };
+			quiet.ctx.getSystemPrompt = () => "";
+			await emit(quiet, "session_start", { reason: "startup" });
+			const quietSent = (await emit(quiet, "context", { messages: [
+				{ role: "user", content: "question", timestamp: 1 },
+				call(["a"], 36_519), result("a", 84_640),
+			] }))[0].messages as any[];
+			assert.equal(asked(quietSent).length, 0);
+			await emit(quiet, "session_shutdown", {});
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 
@@ -1668,7 +2012,7 @@ describe("pi-clm entry point", () => {
 		try {
 			await harness.commands.get("clm").handler("config budget 200k", harness.ctx);
 			assert.match(harness.notifications.at(-1)!, /CLM Budget: 200k\./);
-			await harness.commands.get("clm").handler("config guard off", harness.ctx);
+			await harness.commands.get("clm").handler("config compaction off", harness.ctx);
 			await harness.commands.get("clm").handler("config steering house", harness.ctx);
 			assert.match(harness.notifications.at(-1)!, /CLM Steering: house-brief\.md\./);
 			const before = await emit(harness, "before_agent_start", { systemPrompt: "base" });
@@ -1676,15 +2020,15 @@ describe("pi-clm entry point", () => {
 
 			let details = await clmSettingsText(harness);
 			assert.match(details, /Budget +200k {2}\(changed\)/);
-			assert.match(details, /Overflow guard +off {2}\(changed\)/);
-			assert.match(details, /Guard +off/);
+			assert.match(details, /Pi compaction +off {2}\(changed\)/);
+			assert.match(details, /Compact +Pi's automatic compaction off/);
 			await harness.commands.get("clm").handler("status", harness.ctx);
-			assert.match(harness.notifications.at(-1)!, /settings: budget 200k · overflow guard off · steering house-brief\.md/);
+			assert.match(harness.notifications.at(-1)!, /settings: budget 200k · pi compaction off · steering house-brief\.md/);
 
 			// Stored as a branch-local session entry holding only the differences.
 			const saved = harness.branch.filter((entry) => entry.customType === "pi-clm-settings").at(-1);
 			assert.equal(saved.data.overrides.budget, 200_000);
-			assert.equal(saved.data.overrides.guard, "off");
+			assert.equal(saved.data.overrides.compaction, "off");
 			assert.equal("reserve" in saved.data.overrides, false);
 
 			// Setting a value back to its default drops the override.
@@ -1708,7 +2052,7 @@ describe("pi-clm entry point", () => {
 			await emit(resumed, "session_start", { reason: "resume" });
 			try {
 				details = await clmSettingsText(resumed);
-				assert.match(details, /Overflow guard +off {2}\(changed\)/, "overrides survive resume");
+				assert.match(details, /Pi compaction +off {2}\(changed\)/, "overrides survive resume");
 				assert.match(details, /Budget +10k\n/);
 				await resumed.commands.get("clm").handler("config reset", resumed.ctx);
 				assert.match(resumed.notifications.at(-1)!, /reset to the defaults/);
@@ -1735,24 +2079,24 @@ describe("pi-clm entry point", () => {
 		try {
 			await harness.commands.get("clm").handler("config budget 200k", harness.ctx);
 			failSettingsSaves = true;
-			await harness.commands.get("clm").handler("config guard off", harness.ctx);
+			await harness.commands.get("clm").handler("config compaction off", harness.ctx);
 			assert.match(harness.notifications.at(-1)!, /Settings unchanged: saving them to the session failed \(disk full\)/);
 			await harness.commands.get("clm").handler("config reset", harness.ctx);
 			assert.match(harness.notifications.at(-1)!, /Settings unchanged/);
 			const details = await clmSettingsText(harness);
-			assert.match(details, /Overflow guard +on\n/, "the unsaved guard change is not active");
+			assert.match(details, /Pi compaction +auto\n/, "the unsaved change is not active");
 			assert.match(details, /Budget +200k {2}\(changed\)/, "the unsaved reset is not active");
 			assert.equal(harness.branch.filter((entry) => entry.customType === "pi-clm-settings").length, 1);
 
 			failSettingsSaves = false;
-			await harness.commands.get("clm").handler("config guard off", harness.ctx);
-			assert.match(await clmSettingsText(harness), /Overflow guard +off {2}\(changed\)/, "saving works again");
+			await harness.commands.get("clm").handler("config compaction off", harness.ctx);
+			assert.match(await clmSettingsText(harness), /Pi compaction +off {2}\(changed\)/, "saving works again");
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 
 	test("CLM settings: a malformed saved entry is ignored with a warning instead of breaking session start", async () => {
 		const harness = createHarness([
-			{ type: "custom", id: "s1", parentId: null, timestamp: new Date().toISOString(), customType: "pi-clm-settings", data: { version: 1, overrides: { reminders: "50/75", guard: "off" } } },
+			{ type: "custom", id: "s1", parentId: null, timestamp: new Date().toISOString(), customType: "pi-clm-settings", data: { version: 1, overrides: { reminders: "50/75", compaction: "off" } } },
 		]);
 		liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 10_000 } });
 		harness.ctx.model = { contextWindow: 100_000 };
@@ -1763,7 +2107,7 @@ describe("pi-clm entry point", () => {
 			await harness.commands.get("clm").handler("path", harness.ctx);
 			assert.match(harness.notifications.at(-1)!, /LIVE_CONTEXT\.md$/, "session start finished: the mirror exists");
 			const details = await clmSettingsText(harness);
-			assert.match(details, /Overflow guard +off {2}\(changed\)/, "the well-formed part still applies");
+			assert.match(details, /Pi compaction +off {2}\(changed\)/, "the well-formed part still applies");
 			assert.match(details, /Reminders +50\/75\/90%\n/);
 			await harness.commands.get("clm").handler("status", harness.ctx);
 			assert.match(harness.notifications.at(-1)!, /⚠ ignored invalid saved settings: reminders/);
@@ -1821,6 +2165,162 @@ describe("pi-clm entry point", () => {
 			assert.match(harness.notifications.at(-1)!, /next request ~2k of 4k budget \(50%\)/);
 			assert.equal(harness.statuses.get("live-context"), "clm 2k / 4k · r0");
 		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
+	test("CLM: prefix-reuse records are off by default: no entries, nothing on the request path", async () => {
+		const names = ["PI_CLM_STATS"] as const;
+		const saved = process.env.PI_CLM_STATS;
+		const drive = async (register: (harness: Harness) => void) => {
+			const harness = createHarness();
+			harness.ctx.model = { id: "qwen3.6-27b", provider: "vllm", contextWindow: 65_536, maxTokens: 4096 };
+			harness.ctx.getSystemPrompt = () => "";
+			register(harness);
+			await emit(harness, "session_start", { reason: "startup" });
+			try {
+				await emit(harness, "before_provider_request", { payload: { messages: [{ role: "user", content: "hi" }] } });
+				await emit(harness, "message_end", { message: { role: "assistant", content: [], usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } }, stopReason: "stop", timestamp: 1 } });
+				await emit(harness, "session_compact", { compactionEntry: { usage: { input: 5, output: 1 } }, reason: "manual" });
+				await emit(harness, "agent_end", { messages: [] });
+			} finally { await emit(harness, "session_shutdown", {}); }
+			return harness.branch.filter((entry) => entry.customType === "pi-clm-stats" || entry.customType === "pi-clm-flops");
+		};
+		try {
+			delete process.env.PI_CLM_STATS;
+			assert.deepEqual(await drive((harness) => liveContextExtension(harness.pi, { editingMode: "clm" })), []);
+			assert.deepEqual(await drive((harness) => clmExtension(harness.pi)), [], "PI_CLM_STATS unset");
+			process.env.PI_CLM_STATS = "off";
+			assert.deepEqual(await drive((harness) => clmExtension(harness.pi)), []);
+			// Off registers no accounting handler at all.
+			const off = createHarness();
+			const on = createHarness();
+			liveContextExtension(off.pi, { editingMode: "clm" });
+			liveContextExtension(on.pi, { editingMode: "clm", stats: true });
+			for (const name of ["before_provider_request", "message_end"]) {
+				assert.equal((on.handlers.get(name)?.length ?? 0) - (off.handlers.get(name)?.length ?? 0), 1, name);
+			}
+			for (const name of ["session_compact", "session_compact_failed", "agent_end", "session_shutdown"]) {
+				assert.equal(on.handlers.get(name)?.length ?? 0, off.handlers.get(name)?.length ?? 0, name);
+			}
+			process.env.PI_CLM_STATS = "on";
+			const entries = await drive((harness) => clmExtension(harness.pi));
+			assert.deepEqual(entries.map((entry) => entry.data), [{ v: 2, kind: "request", replyAt: 1, latencyMs: entries[0]!.data.latencyMs, reusedTokens: 0, reusedUnits: 0, prefixOf: null, newUnits: entries[0]!.data.newUnits }]);
+			assert.equal(typeof entries[0]!.data.latencyMs, "number");
+		} finally {
+			for (const name of names) {
+				if (saved === undefined) delete process.env[name];
+				else process.env[name] = saved;
+			}
+		}
+	});
+
+	test("CLM: with stats on, one entry per model reply with the reused prefix; payloads and model-visible output unchanged", async () => {
+		const make = (withStats: boolean) => {
+			const harness = createHarness();
+			harness.ctx.model = { id: "qwen3.6-27b", provider: "vllm", contextWindow: 65_536, maxTokens: 4096 };
+			harness.ctx.getSystemPrompt = () => "system";
+			liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 3000, reserve: 500 }, stats: withStats });
+			return harness;
+		};
+		const withStats = make(true);
+		const without = make(false);
+		const big = (id: string) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "z".repeat(8000) }], isError: false, timestamp: 3 });
+		const raw: any[] = [
+			{ role: "user", content: "read all", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }, { type: "toolCall", id: "c2", name: "read", arguments: {} }], api: "t", provider: "t", model: "t", usage: { cost: { total: 0 } }, stopReason: "toolUse", timestamp: 2 },
+			big("c1"), big("c2"),
+		];
+		const visible: Record<string, string[]> = { withStats: [], without: [] };
+		const mirrorDirectory = async (harness: Harness) => {
+			await harness.commands.get("clm").handler("path", harness.ctx);
+			return harness.notifications.at(-1)!.replace(/\/[^/]*$/, "");
+		};
+		const step = async (name: string, event: any) => {
+			for (const [key, harness] of [["withStats", withStats], ["without", without]] as const) {
+				const payloadBefore = event.payload ? JSON.stringify(event.payload) : undefined;
+				const copy = structuredClone(event);
+				const results = await emit(harness, name, copy);
+				if (name === "before_provider_request") {
+					assert.ok(results.every((value) => value === undefined), "the payload is never replaced");
+					assert.equal(JSON.stringify(copy.payload), payloadBefore, "the payload is never mutated");
+				}
+				const directory = await mirrorDirectory(harness);
+				visible[key]!.push(JSON.stringify(results.filter((value) => value !== undefined)).replaceAll(directory, "<mirror>").replace(/"timestamp":\d+/g, "\"timestamp\":0"));
+			}
+		};
+		const payload = (messages: any[]) => ({ model: "qwen3.6-27b", messages, max_tokens: 4096 });
+		const reply = (input: number, cacheRead: number | undefined, output: number) => ({
+			type: "message_end",
+			message: { role: "assistant", content: [], usage: { input, output, ...(cacheRead === undefined ? {} : { cacheRead }), cacheWrite: 0, totalTokens: 0, cost: { total: 0 } }, stopReason: "toolUse", timestamp: 1 },
+		});
+		await emit(withStats, "session_start", { reason: "startup" });
+		await emit(without, "session_start", { reason: "startup" });
+		const entries = () => withStats.branch.filter((entry) => entry.customType === "pi-clm-stats").map((entry) => entry.data);
+		try {
+			await step("before_agent_start", { systemPrompt: "base" });
+			await step("context", { messages: raw });
+			await step("before_provider_request", { payload: payload(raw) });
+			assert.deepEqual(entries(), [], "nothing before the response");
+			await step("message_end", reply(2000, 0, 50));
+			const first = entries()[0];
+			assert.deepEqual([first.v, first.kind, first.replyAt, first.reusedTokens, first.prefixOf], [2, "request", 1, 0, null]);
+			assert.equal(typeof first.latencyMs, "number");
+			for (const absent of ["promptTokens", "outputTokens", "cachedTokens", "sentAt", "model", "reminders", "flops"]) assert.equal(absent in first, false, absent);
+
+			const raw2 = [...raw, { role: "assistant", content: [{ type: "text", text: "done" }], api: "t", provider: "t", model: "t", usage: { cost: { total: 0 } }, stopReason: "stop", timestamp: 4 }];
+			await step("context", { messages: raw2 });
+			await step("before_provider_request", { payload: payload(raw2) });
+			await step("message_end", reply(2100, undefined, 20)); // no cache count reported
+			await step("before_provider_request", { payload: payload(raw2) });
+			await step("message_end", reply(0, 0, 0)); // failed: no usage
+			const compactionEntry = { type: "compaction", id: "compaction-1", parentId: null, timestamp: new Date(5).toISOString(), summary: "s", firstKeptEntryId: "x", tokensBefore: 9000, usage: { input: 4000, output: 300, cacheRead: 1000, cacheWrite: 0, totalTokens: 0 } };
+			await step("session_compact", { type: "session_compact", compactionEntry, fromExtension: false, reason: "threshold", willRetry: false });
+			// A cancelled compaction is not a failure; a refused summary request is.
+			await step("session_compact_failed", { type: "session_compact_failed", reason: "threshold", aborted: true, willRetry: false, fromExtension: true });
+			await step("session_compact_failed", { type: "session_compact_failed", reason: "overflow", aborted: false, willRetry: true, fromExtension: false, errorMessage: "400 maximum context length is 65536 tokens" });
+			await step("agent_end", { messages: [] });
+			assert.deepEqual(visible.withStats, visible.without, "model-visible output is identical with and without accounting");
+			const all = entries();
+			assert.deepEqual(all.map((entry) => entry.kind), ["request", "request", "no-usage"], "compactions and run ends are not recorded");
+			assert.deepEqual([all[1].reusedTokens, all[1].prefixOf], [2000, 1]);
+			assert.equal(without.branch.some((entry) => entry.customType === "pi-clm-stats"), false);
+		} finally {
+			await emit(withStats, "session_shutdown", {});
+			await emit(without, "session_shutdown", {});
+		}
+		assert.equal(entries().length, 3, "nothing at shutdown");
+	});
+
+	test("CLM: prefix-reuse records resume from the branch: the trie continues and nothing is recorded twice", async () => {
+		const first = createHarness();
+		first.ctx.model = { id: "qwen3.6-27b", contextWindow: 65_536, maxTokens: 4096 };
+		first.ctx.getSystemPrompt = () => "";
+		liveContextExtension(first.pi, { editingMode: "clm", stats: true });
+		const user = { role: "user", content: "question" };
+		const call = { role: "assistant", content: "searching" };
+		const toolResult = { role: "tool", content: "result" };
+		const ask = async (harness: Harness, messages: unknown[], input: number, cacheRead: number) => {
+			await emit(harness, "before_provider_request", { payload: { messages, tools: [{ name: "search" }] } });
+			await emit(harness, "message_end", { message: { role: "assistant", content: [], usage: { input, output: 5, cacheRead, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } }, stopReason: "stop", timestamp: 1 } });
+		};
+		await emit(first, "session_start", { reason: "startup" });
+		await ask(first, [user], 1000, 0);
+		await ask(first, [user, call, toolResult], 300, 1000);
+		await emit(first, "agent_end", { messages: [] });
+		await emit(first, "session_shutdown", {});
+		const recorded = first.branch.filter((entry) => entry.customType === "pi-clm-stats").length;
+		assert.equal(recorded, 2);
+
+		const resumed = createHarness([...first.branch]);
+		resumed.ctx.model = first.ctx.model;
+		resumed.ctx.getSystemPrompt = () => "";
+		liveContextExtension(resumed.pi, { editingMode: "clm", stats: true });
+		await emit(resumed, "session_start", { reason: "resume" });
+		assert.equal(resumed.branch.filter((entry) => entry.customType === "pi-clm-stats").length, recorded, "restore appends nothing");
+		try {
+			await ask(resumed, [user, call, toolResult, { role: "assistant", content: "done" }], 100, 1300);
+			const third = resumed.branch.filter((entry) => entry.customType === "pi-clm-stats").at(-1)!.data;
+			assert.deepEqual([third.kind, third.reusedTokens, third.reusedUnits, third.prefixOf], ["request", 1300, 4, 2]);
+		} finally { await emit(resumed, "session_shutdown", {}); }
 	});
 
 	test("CLM: /clm-compact sends a fixed prompt asking the model to compact its own context", async (t) => {
@@ -1968,6 +2468,69 @@ describe("pi-clm entry point", () => {
 		} finally {
 			if (saved === undefined) delete process.env.PI_CLM_COMPACT_PROMPT;
 			else process.env.PI_CLM_COMPACT_PROMPT = saved;
+		}
+	});
+
+	test("CLM: the settings file sets the defaults, and session changes and reset are measured against them", async () => {
+		const settingsFile = join(TEST_AGENT_DIR, "pi-clm", "settings.json");
+		await mkdir(join(TEST_AGENT_DIR, "pi-clm"), { recursive: true });
+		await writeFile(settingsFile, JSON.stringify({ budget: "200k", reminders: "off", cap: "10k" }));
+		const harness = createHarness();
+		try {
+			clmExtension(harness.pi);
+			await emit(harness, "session_start", { reason: "startup" });
+			let details = await clmSettingsText(harness);
+			assert.match(details, /Budget +200k\n/);
+			assert.match(details, /Reminders +off\n/);
+			assert.match(details, /Observation cap +10k chars\n/);
+
+			await harness.commands.get("clm").handler("config budget 50k", harness.ctx);
+			assert.match(await clmSettingsText(harness), /Budget +50k {2}\(changed\)/);
+			await harness.commands.get("clm").handler("config reset", harness.ctx);
+			details = await clmSettingsText(harness);
+			assert.match(details, /Budget +200k\n/, "reset returns to the file's default");
+			assert.match(details, /Records +prefix reuse off \(read-only/, "the recording option is shown, not offered as a choice");
+			assert.equal(JSON.parse(await readFile(settingsFile, "utf8")).budget, "200k", "the file is never written");
+
+			await harness.commands.get("clm").handler("status", harness.ctx);
+			assert.doesNotMatch(harness.notifications.join("\n"), /settings file/, "a file used in full is not mentioned");
+		} finally {
+			await rm(settingsFile, { force: true });
+			await emit(harness, "session_shutdown", {});
+		}
+	});
+
+	test("CLM: a mistake in the settings file is skipped and reported at session start and in the status", async () => {
+		const settingsFile = join(TEST_AGENT_DIR, "pi-clm", "settings.json");
+		await mkdir(join(TEST_AGENT_DIR, "pi-clm"), { recursive: true });
+		const harness = createHarness();
+		try {
+			await writeFile(settingsFile, JSON.stringify({ budgte: "200k", cap: "10k" }));
+			clmExtension(harness.pi);
+			await emit(harness, "session_start", { reason: "startup" });
+			const atStart = harness.notifications.find((message) => message.startsWith("pi-clm: settings file"));
+			assert.match(atStart ?? "", /settings\.json\): ignored unknown setting "budgte"\. Settings: budget, /);
+			const details = await clmSettingsText(harness);
+			assert.match(details, /Observation cap +10k chars\n/, "the rest of the file applies");
+			assert.match(details, /Budget +model window\n/);
+			await harness.commands.get("clm").handler("status", harness.ctx);
+			assert.match(harness.notifications.at(-1)!, /⚠ settings file .*unknown setting "budgte"/);
+			// A session change does not clear it: the file is still wrong.
+			await harness.commands.get("clm").handler("config reserve 4k", harness.ctx);
+			await harness.commands.get("clm").handler("status", harness.ctx);
+			assert.match(harness.notifications.at(-1)!, /⚠ settings file /);
+
+			await writeFile(settingsFile, "{ not json");
+			const broken = createHarness();
+			clmExtension(broken.pi);
+			await emit(broken, "session_start", { reason: "startup" });
+			try {
+				assert.ok(broken.notifications.some((message) => /^pi-clm: settings file ignored .*not valid JSON/.test(message)));
+				assert.match(await clmSettingsText(broken), /Observation cap +off\n/);
+			} finally { await emit(broken, "session_shutdown", {}); }
+		} finally {
+			await rm(settingsFile, { force: true });
+			await emit(harness, "session_shutdown", {});
 		}
 	});
 
