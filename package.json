@@ -1,6 +1,6 @@
 {
   "name": "@lolipopshock/pi-clm",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Pi extension that lets the model manage its own context: the next request's context is mirrored to a file the model edits with ordinary tools",
   "type": "module",
   "license": "MIT",
@@ -28,10 +28,10 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "0.85.0",
-    "@earendil-works/pi-ai": "0.85.0",
-    "@earendil-works/pi-coding-agent": "0.85.0",
-    "@earendil-works/pi-tui": "0.85.0",
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-tui": "1.8.0",
     "@types/node": "22.19.15",
     "tsx": "4.21.0",
     "typebox": "1.1.12",

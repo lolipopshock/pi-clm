@@ -6,7 +6,14 @@ permissions:
   contents: read
 jobs:
   test:
+    name: test (Pi ${{ matrix.pi }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # "pinned" is the version in package.json (the newest we develop on); 0.85.0 is the
+        # oldest Pi pi-clm supports.
+        pi: [pinned, 0.85.0]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -15,5 +22,13 @@ jobs:
           node-version: '22'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Use Pi ${{ matrix.pi }}
+        if: matrix.pi != 'pinned'
+        run: >-
+          pnpm add -D
+          @earendil-works/pi-agent-core@${{ matrix.pi }}
+          @earendil-works/pi-ai@${{ matrix.pi }}
+          @earendil-works/pi-coding-agent@${{ matrix.pi }}
+          @earendil-works/pi-tui@${{ matrix.pi }}
       - run: pnpm typecheck
       - run: pnpm test

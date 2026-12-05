@@ -30,19 +30,26 @@ the model how much room it has.
 
 ## What runs without the model
 
-Two things run on their own, because a single turn with many parallel tool calls can
-outrun any reminder:
-
-- **Overflow guard** — if the estimated request exceeds the budget (default: the model's
-  context window minus generation headroom), the oldest tool results after the last edit
-  are swapped for one-line notes pointing at files with the full text.
+- **Compaction at the window** — when the context nears the model's window, where Pi would
+  compact, the model is asked to compact its own context first; Pi's summary runs only if
+  that does not help.
 - **Calibration** — the size estimate is corrected against the provider's own count of
   each request, so dense content (code, random strings) does not slip past the budget.
 
-Pi's automatic compaction is paused in CLM mode; it measures the raw transcript and would
-discard the model's edits. Manual `/compact` still works, but it summarizes the raw
-history and resets the projection; `/clm-compact` instead asks the model to do the
-compaction by editing its mirror, with a fixed prompt you can replace.
+Manual `/compact` still works,
+but it summarizes the raw history and resets the projection; `/clm-compact` asks the model
+to do the compaction by editing its mirror, with a fixed prompt you can replace.
+
+## Compute accounting
+
+The cost of a run is computed after it from the session file by
+[`docs/examples/clm_stats.py`](examples/clm_stats.py): decoded tokens for any model, and for
+open models the cost measure of [Context Language Models](https://arxiv.org/abs/2609.37725),
+FLOPs with reused prefixes. With `"stats": "on"` (or `PI_CLM_STATS=on`), pi-clm also records
+per reply the prefix its request reused from earlier requests, which needs the payload as sent
+and so is measured live; without it the prefix can be rebuilt afterwards. Off by default; bookkeeping
+only, nothing is sent to the model or shown in the panel. See
+[configuration.md](configuration.md#accounting-records).
 
 ## The panel
 
@@ -61,7 +68,7 @@ compaction by editing its mirror, with a fixed prompt you can replace.
 - **edits** — per revision, every message before and after. `Enter` expands a message into
   a side-by-side diff (changed words highlighted; one column below 60 columns), `a`
   expands all, `↑ ↓` scroll through a long diff, `← →` switch revisions.
-- **settings** — sizes, the guard limit and files above the settings list; `↑ ↓` select and
+- **settings** — sizes, how compaction runs and files above the settings list; `↑ ↓` select and
   `Enter` changes a setting (cycles its choices, or asks for a value). Changes apply at
   once and are saved in the session; see [configuration.md](configuration.md).
 
@@ -77,4 +84,4 @@ context it should have kept. Remote tool backends cannot see the local mirror.
 
 [architecture.md](architecture.md) describes the system as implemented: the request
 lifecycle, the mirror format, validation, persistence and branches, the budget, the
-overflow guard, settings, the panel, and the design notes and known limitations.
+compaction, settings, the panel, and the design notes and known limitations.

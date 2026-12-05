@@ -5,8 +5,16 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	buildSessionContext,
+	calculateContextTokens,
+	compact,
+	DEFAULT_COMPACTION_SETTINGS,
 	estimateTokens,
+	findCutPoint,
+	SettingsManager,
+	shouldCompact,
+	type CompactionResult,
 	type ExtensionAPI,
+	type SessionBeforeCompactEvent,
 	type ExtensionCommandContext,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -49,15 +57,9 @@ import {
 	type BudgetPolicyConfig,
 	type BudgetReading,
 } from "./budget.ts";
+import { StatsRecorder, STATS_ENTRY, type ResponseUsage } from "./stats.ts";
 import { classifyMirrorToolCall } from "./mirror-guard.ts";
 import { capObservations, resolveObservationCap, type ObservationCapPolicy } from "./observation.ts";
-import {
-	applyOverflowGuard,
-	overflowGuardLimit,
-	overflowNoticeText,
-	resolveOverflowGuard,
-	type OverflowGuardPolicy,
-} from "./overflow.ts";
 import { PressureTracker, selectContextVisibleMessages } from "./policy.ts";
 import {
 	compositionWarningText,
@@ -117,6 +119,19 @@ import {
 const STATUS_KEY = "live-context";
 const NOTICE_TYPE = "live-context-notice";
 const CONTINUITY_MESSAGE_TYPE = "live-context-continuity";
+/** Session entry recording each automatic /clm-compact, each fallback to Pi's compaction and each failed Pi compaction (#39). */
+export const LIVE_CONTEXT_COMPACTION = "live-context-compaction";
+/**
+ * Model requests (not turns) an automatic /clm-compact may take without an accepted edit
+ * before Pi's own compaction is let through: enough to read the mirror and write the edit.
+ * Near the window there is room for few more: on a 64k window a turn often adds ~11k.
+ */
+const AUTO_COMPACT_PATIENCE = 4;
+/**
+ * Room the compaction turn needs above the context it carries: the prompt and the model's
+ * reply (pi-ai keeps 4096 tokens free when it sizes the reply).
+ */
+const AUTO_COMPACT_HEADROOM = 4096;
 const EXTENSION_DIR = dirname(fileURLToPath(import.meta.url));
 
 const AnnotationParameters = Type.Object({
@@ -209,14 +224,11 @@ export interface LiveContextExtensionOptions {
 	observationCap?: Partial<ObservationCapPolicy>;
 	/** CLM-mode steering document appended to the system prompt; strategy lives here, not in the harness. */
 	steeringPath?: string;
-	/** CLM-mode overflow guard: withhold the oldest tool results when the estimated request exceeds the limit. */
-	overflow?: Partial<OverflowGuardPolicy>;
 	/**
-	 * CLM-mode policy for Pi's automatic compaction. `auto` (default) cancels threshold
-	 * compactions whenever a budget is enforced by the overflow guard — Pi measures the raw
-	 * transcript, which CLM never shrinks, and its summary would discard the model's edits.
-	 * `off` cancels every automatic compaction (manual /compact still works). `on` leaves Pi
-	 * alone.
+	 * CLM-mode policy for Pi's automatic compaction. `auto` (default): at Pi's threshold the
+	 * model compacts its own context first (the /clm-compact prompt), and Pi's compaction is
+	 * the fallback (#39). `off` cancels every automatic compaction (manual /compact still
+	 * works). `on` leaves Pi alone.
 	 */
 	nativeCompaction?: "auto" | "off" | "on";
 	/** Initial estimator calibration factor (≥1); learned from provider counts afterwards. */
@@ -230,12 +242,32 @@ export interface LiveContextExtensionOptions {
 	sizeTrailer?: boolean;
 	/** `/clm-compact` prompt template (markdown with {{placeholders}}); default is the built-in prompt. */
 	compactPromptPath?: string;
+	/** What the settings file held that could not be used; shown at session start and in the status until the file is fixed. */
+	settingsFileWarning?: string;
+	/** Pi's compaction settings; read from Pi's settings files when not given (tests pass them). */
+	piCompactionSettings?: { enabled: boolean; reserveTokens: number };
+	/**
+	 * The summary call of a Pi compaction pi-clm builds from its edited view (see
+	 * `session_before_compact`). Default: Pi's own `compact()` with the session's model, auth
+	 * and thinking level, as Pi calls it. Tests pass a stub.
+	 */
+	summarizeCompaction?: (
+		preparation: Parameters<typeof compact>[0],
+		ctx: ExtensionContext,
+		options: { customInstructions?: string; signal?: AbortSignal },
+	) => Promise<CompactionResult>;
 	/**
 	 * CLM-mode banner: on the first session after install, replace Pi's startup header with a
 	 * short introduction; `/clm about` shows it again. Off unless enabled, so hosts and tests
 	 * never write the marker file (`<agent dir>/pi-clm/welcomed` unless `markerPath` is given).
 	 */
 	banner?: { enabled?: boolean; markerPath?: string };
+	/**
+	 * Prefix-reuse records (`src/stats.ts`): one small `pi-clm-stats` session entry per model
+	 * reply with the prompt prefix its request reused and its latency. Off unless true (the package entry passes
+	 * `"stats"` / `PI_CLM_STATS`); when off, no hook is registered. Never changes a request.
+	 */
+	stats?: boolean;
 }
 
 export default function liveContextExtension(pi: ExtensionAPI, options: LiveContextExtensionOptions = {}): void {
@@ -258,12 +290,22 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	let checkpointHistory: ProjectionCheckpoint[] = [];
 	/** The reset revision whose revival already failed; the checked prefix cannot change until the state does. */
 	let revivalFailedAt: number | undefined;
+	/**
+	 * An automatic /clm-compact sent at Pi's threshold (#39): the revision it was sent at and
+	 * the requests since. Cleared once a reply reports a size under the threshold.
+	 */
+	let autoCompact: { revision: number; requests: number; threshold: number } | undefined;
+	/** Pi's compaction threshold (window − its reserveTokens), learned from its last threshold event. */
+	let compactionThreshold: number | undefined;
+	/** The revision the most recent request carried, so its reported size can be attributed. */
+	let lastRequestRevision: number | undefined;
+	/** Pi's compaction settings (enabled, reserveTokens), so pi-clm can apply Pi's rule itself. */
+	let piCompaction = options.piCompactionSettings;
 	const pressure = new PressureTracker();
 	const continuitySize = new ContinuitySizeTracker();
+	const recorder = options.stats === true ? new StatsRecorder() : undefined;
 	let budgetPolicy = resolveBudgetPolicy(options.budget);
 	let observationCap = resolveObservationCap(options.observationCap);
-	let overflowGuard = resolveOverflowGuard(options.overflow);
-	let pendingOverflowNotice: string | undefined;
 	const calibrator = new EstimateCalibrator({ initial: options.estimateFactor });
 	let oneToolPerTurn = editingMode === "clm" && options.oneToolPerTurn === true;
 	let sizeTrailer = editingMode === "clm" && options.sizeTrailer === true;
@@ -272,7 +314,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	let nativeCompaction = options.nativeCompaction ?? "auto";
 	let steering: SteeringDocument | undefined;
 	let steeringError: string | undefined;
-	// CLM settings: defaults come from the options (environment at load); the panel and
+	// CLM settings: defaults come from the options (settings file and environment at load); the panel and
 	// `/clm config` store per-session overrides as a branch-local session entry.
 	const baseSettings = defaultClmSettings(options);
 	let settingsOverrides: ClmSettingsOverrides = {};
@@ -329,6 +371,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		const nextBudgetPolicy = resolveBudgetPolicy({
 			...options.budget,
 			contextBudget: next.budget,
+			contextBudgetPercent: next.budgetPercent,
 			reserve: next.reserve,
 			remindAtFractions: next.reminders,
 			remindAtReserve: sameReminders ? options.budget?.remindAtReserve ?? true : next.reminders.length > 0,
@@ -346,10 +389,12 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	function activateSettings(staged: StagedSettings): void {
 		const next = staged.settings;
 		const budgetChanged =
-			next.budget !== settings.budget || next.reserve !== settings.reserve || next.reminders.join(",") !== settings.reminders.join(",");
+			next.budget !== settings.budget ||
+			next.budgetPercent !== settings.budgetPercent ||
+			next.reserve !== settings.reserve ||
+			next.reminders.join(",") !== settings.reminders.join(",");
 		budgetPolicy = staged.budgetPolicy;
 		observationCap = staged.observationCap;
-		overflowGuard = resolveOverflowGuard({ mode: next.guard });
 		nativeCompaction = next.compaction;
 		oneToolPerTurn = next.oneTool;
 		sizeTrailer = next.trailer;
@@ -433,6 +478,68 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		return calibrator.apply(systemPromptTokens + estimateLiveContextTokens(messages) + noticeTokens);
 	}
 
+	/**
+	 * The session's messages with the current projection applied, placed the way the context
+	 * hook places it: the session file can differ from Pi's live conversation (it keeps a retried
+	 * failed reply, for example), so a checkpoint that does not apply as is gets the hook's
+	 * recoveries, without persisting anything. `undefined` when it cannot be placed.
+	 */
+	function projectedSessionMessages(ctx: ExtensionContext, raw: LiveContextMessage[]): { messages: LiveContextMessage[]; suffix: LiveContextMessage[] } | undefined {
+		if (!state.enabled || !state.checkpoint) return { messages: raw, suffix: [] };
+		const projection = applyProjection(raw, state.checkpoint);
+		if (projection.valid) return projection;
+		const retry = recoverProjectionFromRetryErrors(raw, state.checkpoint, checkpointHistory);
+		const recovery = retry.valid ? retry : recoverProjectionAtEditBoundary(raw, state.checkpoint, { lostHistory: branchLostEntries(ctx) });
+		return recovery.valid ? recovery : undefined;
+	}
+
+	function sessionRawMessages(ctx: ExtensionContext): LiveContextMessage[] {
+		return asLiveMessages(
+			buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()).messages,
+		).filter((message) => message.role !== "system");
+	}
+
+	/**
+	 * Pi's live conversation as it now stands: the messages the context hook last received
+	 * (which the saved edit was made against), then what the session file added after the last
+	 * of them (the reply and its tool results). The session file alone can differ from it: it
+	 * keeps a reply Pi dropped when it retried (an error, or a length stop at the window before
+	 * Pi's overflow recovery); such a reply is directly followed by the retry's reply. The file's messages when the hook has not run
+	 * since the session was loaded, or its last message is not found in the file.
+	 */
+	function liveConversationFromSession(file: LiveContextMessage[]): LiveContextMessage[] {
+		const seen = currentContextView?.rawMessages;
+		const last = seen?.at(-1);
+		if (!seen || !last) return file;
+		const key = JSON.stringify(last);
+		for (let index = file.length - 1; index >= 0; index--) {
+			const message = file[index]!;
+			if (message === last || (message.role === last.role && message.timestamp === last.timestamp && JSON.stringify(message) === key)) {
+				// A reply directly followed by another reply was retried, and Pi dropped it (the retry's
+				// context call sees the same messages as the failed request's).
+				const tail = file.slice(index + 1).filter((message, at, all) => !(message.role === "assistant" && all[at + 1]?.role === "assistant"));
+				return [...seen, ...tail];
+			}
+		}
+		return file;
+	}
+
+	/**
+	 * The next request as the session now stands, with the current projection applied, so an
+	 * edit accepted since the last request counts. Calibrated like the reminders. `undefined`
+	 * when the projection cannot be placed on the session's messages: the raw history would
+	 * overstate the request by everything the edits removed (q53: 268k for a 64k request).
+	 */
+	function estimateNextRequestFromSession(ctx: ExtensionContext): number | undefined {
+		const file = sessionRawMessages(ctx);
+		const live = liveConversationFromSession(file);
+		const projected = projectedSessionMessages(ctx, live) ?? (live === file ? undefined : projectedSessionMessages(ctx, file));
+		if (!projected) return undefined;
+		let effective = selectContextVisibleMessages(projected.messages);
+		if (editingMode === "clm") effective = capObservations(effective, observationCap);
+		return estimateRequestTokens(ctx, withManagedContinuity(effective, continuityMessage(ctx, effective)));
+	}
+
 	/** Calibrated sizes for status text: the next request, and raw vs sent messages. */
 	function sizeFigures(ctx: ExtensionContext): {
 		next?: number;
@@ -486,6 +593,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 
 	function warnings(): string[] {
 		const lines: string[] = [];
+		if (options.settingsFileWarning) lines.push(`⚠ ${options.settingsFileWarning}`);
 		if (settingsWarning) lines.push(`⚠ ${settingsWarning}`);
 		if (steeringError) lines.push(`⚠ steering document not loaded: ${steeringError}`);
 		if (state.lastOutcome?.kind === "rejected") lines.push(`⚠ last edit rejected: ${state.lastOutcome.message}`);
@@ -516,10 +624,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	function settingsDetails(ctx: ExtensionContext): string[] {
 		const { next, observed, budget } = sizeFigures(ctx);
 		const window = ctx.model?.contextWindow;
-		const limit = (() => {
-			const resolved = resolveBudget(budgetPolicy, window);
-			return resolved ? overflowGuardLimit(resolved.budget, resolved.reserve, window) : undefined;
-		})();
 		const active = activeContinuityAnnotations(annotations).length;
 		const archived = annotations.filter((annotation) => annotation.retention === "archive" && annotation.resolvedAt === undefined).length;
 		return [
@@ -531,8 +635,9 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			calibrator.sampleCount === 0
 				? `          estimate not calibrated yet (characters ÷ 4 until the provider reports a size)`
 				: `          estimate ×${calibrator.factor.toFixed(2)}, calibrated from ${calibrator.sampleCount} provider count${calibrator.sampleCount === 1 ? "" : "s"}`,
-			`Guard     ${overflowGuard.mode === "off" ? "off" : `withholds the oldest tool results above ${limit === undefined ? "?" : formatTokens(limit)}`}${nativeCompaction === "on" ? "" : nativeCompaction === "off" ? " · Pi's automatic compaction off" : overflowGuard.mode === "off" ? "" : " · Pi's automatic compaction paused"}`,
+			`Compact   ${nativeCompaction === "on" ? "Pi's automatic compaction, unchanged" : nativeCompaction === "off" ? "Pi's automatic compaction off" : `at Pi's threshold${compactionThreshold !== undefined ? ` (${formatTokens(compactionThreshold)})` : ""} the model compacts first, Pi's compaction is the fallback`}`,
 			// The steering hash identifies an experiment arm exactly (matches `sha256sum`).
+			`Records   prefix reuse ${recorder ? "on" : "off"} (read-only: set at startup with "stats" or PI_CLM_STATS)`,
 			...(steering ? [`Prompt    steering ${steering.name} (sha256sum ${steering.hash}…) · ${steering.path}`] : []),
 			`Files     mirror ${store ? shortPath(store.filePath) : "unavailable"} (full path: /clm path)`,
 			`          annotations ${annotations.length === 0 ? "none" : `${active} continuity/pin · ${archived} archive · ${annotations.length} total`}${maxTokensLifts > 0 ? ` · max_tokens clamp lifted on ${maxTokensLifts} request${maxTokensLifts === 1 ? "" : "s"}` : ""}`,
@@ -575,7 +680,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 					label: "Reset to defaults",
 					value: Object.keys(settingsOverrides).length === 0 ? "nothing changed" : `${Object.keys(settingsOverrides).length} changed`,
 					choices: Object.keys(settingsOverrides).length === 0 ? undefined : [`${Object.keys(settingsOverrides).length} changed`, "reset now"],
-					description: "Drop this session's changes; the environment defaults apply again.",
+					description: "Drop this session's changes; the settings file and environment defaults apply again.",
 				},
 			],
 			apply: (id, value) => {
@@ -682,12 +787,91 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		invalidationStreak = 0;
 		compositionWarned = false;
 		revivalFailedAt = undefined;
+		autoCompact = undefined;
+		lastRequestRevision = undefined;
 		continuitySize.reset();
 		budgetTracker.reset();
 		lastBudgetReading = undefined;
 		projectionReplaced = false;
 		calibrator.reset();
+		recorder?.restore(branch);
 		updateStatus(ctx);
+	}
+
+	/** The /clm-compact prompt sent automatically at Pi's threshold, or undefined if it cannot be sent. */
+	function autoCompactPrompt(ctx: ExtensionContext, current: number, threshold: number): string | undefined {
+		if (!store) return undefined;
+		let template: string;
+		try {
+			template = loadCompactPrompt(settings.compactPrompt);
+		} catch {
+			return undefined;
+		}
+		const { budget } = sizeFigures(ctx);
+		return buildCompactPrompt(template, {
+			mirror: store.filePath,
+			current,
+			budget,
+			instructions:
+				`pi-clm sent this automatically: the context is near the model's window, where Pi compacts (above ${formatTokens(threshold)} tokens). ` +
+				"If the context stays above that, Pi's own summary will replace the older history.",
+		});
+	}
+
+	/**
+	 * Pi's own size for the request about to be sent: the last reply's reported usage plus an
+	 * estimate of the messages after it (Pi's estimateContextTokens), unless an edit was
+	 * accepted since that reply; then the edited request is estimated instead.
+	 */
+	function piRuleSize(ctx: ExtensionContext, effective: readonly LiveContextMessage[]): { size: number; source: "pi" | "estimate" } {
+		const editedSinceReply = lastRequestRevision !== undefined && state.revision !== lastRequestRevision;
+		let lastAssistant = -1;
+		for (let index = effective.length - 1; index >= 0; index--) {
+			const message = effective[index] as { role?: string; stopReason?: string; usage?: unknown };
+			if (message.role === "assistant" && message.usage && message.stopReason !== "aborted" && message.stopReason !== "error") {
+				lastAssistant = index;
+				break;
+			}
+		}
+		if (editedSinceReply || lastAssistant < 0) {
+			return { size: estimateRequestTokens(ctx, [...effective]), source: "estimate" };
+		}
+		const usage = (effective[lastAssistant] as unknown as { usage: Parameters<typeof calculateContextTokens>[0] }).usage;
+		const trailing = asAgentMessages(effective.slice(lastAssistant + 1)).reduce((total, message) => total + estimateTokens(message), 0);
+		return { size: calculateContextTokens(usage) + trailing, source: "pi" };
+	}
+
+	/** Start an automatic /clm-compact when Pi's rule says compact (see the context hook). */
+	function startAutoCompactFromPiRule(ctx: ExtensionContext, effective: readonly LiveContextMessage[]): void {
+		const window = ctx.model?.contextWindow;
+		if (!window || !piCompaction) return;
+		const { size, source } = piRuleSize(ctx, effective);
+		const settings = { ...DEFAULT_COMPACTION_SETTINGS, enabled: true, reserveTokens: piCompaction.reserveTokens };
+		if (!shouldCompact(size, window, settings)) return;
+		const threshold = window - piCompaction.reserveTokens;
+		compactionThreshold = threshold;
+		const prompt = autoCompactPrompt(ctx, size, threshold);
+		// If even this request cannot carry the prompt, nothing pre-send is left to pi-clm: Pi's
+		// own handling (its threshold event or its overflow recovery) takes it from here.
+		if (!prompt || size + estimateTextTokens(prompt) + AUTO_COMPACT_HEADROOM > window) return;
+		autoCompact = { revision: state.revision, requests: 0, threshold };
+		recordCompaction(ctx, "clm-compact", size, source, threshold);
+		ctx.ui.notify(`pi-clm: the context is near the window (~${formatTokens(size)} of ${formatTokens(window)}); asking the model to compact it.`, "info");
+	}
+
+	/** Record an automatic /clm-compact or a fallback to Pi's compaction, so their frequency is in the session file. */
+	function recordCompaction(ctx: ExtensionContext, kind: "clm-compact" | "pi-compaction", tokens: number, source: "pi" | "estimate", threshold: number): void {
+		pi.appendEntry(LIVE_CONTEXT_COMPACTION, {
+			version: 1,
+			kind,
+			revision: state.revision,
+			// Pi's own measure, or pi-clm's estimate when an edit was accepted after the last reply.
+			tokens,
+			source,
+			threshold,
+			window: ctx.model?.contextWindow,
+			at: new Date().toISOString(),
+		});
 	}
 
 	function queueOutcomeNotice(message: string): void {
@@ -1118,23 +1302,19 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	function contextSnapshot(ctx: ExtensionContext): CurrentContextView & { rawMessages: LiveContextMessage[] } {
 		const captured = currentContextView;
 		if (captured?.rawMessages) return { ...captured, rawMessages: captured.rawMessages };
-		const sessionRawMessages = asLiveMessages(
-			buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()).messages,
-		).filter((message) => message.role !== "system");
-		const sessionProjection = state.enabled ? applyProjection(sessionRawMessages, state.checkpoint) : undefined;
-		const visibleRaw = selectContextVisibleMessages(sessionRawMessages);
-		const effective = selectContextVisibleMessages(
-			sessionProjection?.valid ? sessionProjection.messages : sessionRawMessages,
-		);
-		const suffix = sessionProjection?.valid
+		const rawSession = sessionRawMessages(ctx);
+		const sessionProjection = projectedSessionMessages(ctx, rawSession);
+		const visibleRaw = selectContextVisibleMessages(rawSession);
+		const effective = selectContextVisibleMessages(sessionProjection ? sessionProjection.messages : rawSession);
+		const suffix = sessionProjection
 			? selectContextVisibleMessages(sessionProjection.suffix)
 			: [];
 		const rawTokens = estimateLiveContextTokens(visibleRaw);
 		const managedContinuity = continuityMessage(ctx, effective);
 		const modelEffective = withManagedContinuity(effective, managedContinuity);
 		return {
-			rawMessageCount: sessionRawMessages.length,
-			rawMessages: [...sessionRawMessages],
+			rawMessageCount: rawSession.length,
+			rawMessages: [...rawSession],
 			effectiveMessages: [...modelEffective],
 			suffixMessageCount: suffix.length,
 			rawTokens,
@@ -1334,10 +1514,19 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
+		if (!options.piCompactionSettings) {
+			try {
+				const read = SettingsManager.create(ctx.cwd, getAgentDir()).getCompactionSettings();
+				piCompaction = { enabled: read.enabled, reserveTokens: read.reserveTokens };
+			} catch {
+				piCompaction = { enabled: true, reserveTokens: DEFAULT_COMPACTION_SETTINGS.reserveTokens ?? 16_384 };
+			}
+		}
 		pressure.reset();
 		budgetTracker.reset();
 		mirrorMutationSeen = false;
 		restore(ctx);
+		if (options.settingsFileWarning) ctx.ui.notify(`pi-clm: ${options.settingsFileWarning}`, "warning");
 		if (settingsWarning) ctx.ui.notify(`pi-clm: ${settingsWarning}`, "warning");
 		if (steeringError) ctx.ui.notify(`pi-clm: steering document not loaded: ${steeringError}`, "warning");
 		await replaceStore(ctx);
@@ -1437,33 +1626,8 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		const visibleRawMessages = selectContextVisibleMessages(rawMessages);
 		effectiveMessages = selectContextVisibleMessages(effectiveMessages);
 		if (editingMode === "clm") effectiveMessages = capObservations(effectiveMessages, observationCap);
-		pendingOverflowNotice = undefined;
 		// Learn from the provider's count of the previous request before estimating this one.
 		if (editingMode === "clm") calibrator.observe(lastProviderReportedTokens(rawMessages));
-		if (editingMode === "clm" && overflowGuard.mode === "withhold") {
-			const resolved = resolveBudget(budgetPolicy, ctx.model?.contextWindow);
-			if (resolved) {
-				const limit = overflowGuardLimit(resolved.budget, resolved.reserve, ctx.model?.contextWindow);
-				const fixedTokens = calibrator.apply(
-					estimateTextTokens(ctx.getSystemPrompt?.() ?? "") + (pendingNotice ? estimateTextTokens(pendingNotice) : 0),
-				);
-				const guarded = applyOverflowGuard(effectiveMessages, {
-					limit,
-					fixedTokens,
-					estimate: (messages) => calibrator.apply(estimateLiveContextTokens(messages)),
-					saveDirectory: store ? join(store.directory, "withheld") : undefined,
-					// Only the raw suffix after the accepted projection is withholdable; the
-					// model's own accepted context is respected.
-					protectBefore: state.checkpoint
-						? Math.max(0, effectiveMessages.length - selectContextVisibleMessages(suffixMessages).length)
-						: 0,
-				});
-				if (guarded.withheld.length > 0) {
-					effectiveMessages = guarded.messages;
-					pendingOverflowNotice = overflowNoticeText(guarded, limit);
-				}
-			}
-		}
 		const visibleSuffixMessages = selectContextVisibleMessages(suffixMessages);
 		const rawTokens = estimateLiveContextTokens(visibleRawMessages);
 		const projectionTokens = sameMessageSequence(visibleRawMessages, effectiveMessages)
@@ -1514,17 +1678,28 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		const output = [...modelEffectiveMessages];
 		const outcomeNotice = pendingNotice;
 		const sizeNotice = continuitySizeNotice(managedContinuity);
-		const overflowNotice = pendingOverflowNotice;
 		const notices = [
 			outcomeNotice,
-			overflowNotice,
 			editingMode === "clm"
-				? budgetNotice(ctx, rawMessages, modelEffectiveMessages, [outcomeNotice, overflowNotice, sizeNotice].filter((n): n is string => Boolean(n)))
+				? budgetNotice(ctx, rawMessages, modelEffectiveMessages, [outcomeNotice, sizeNotice].filter((n): n is string => Boolean(n)))
 				: pressureNotice(ctx),
 			sizeNotice,
 		]
 			.filter((notice): notice is string => Boolean(notice));
 		pendingNotice = undefined;
+		// Pi's threshold rule, applied here too (#39). Pi checks it before each model call, but in
+		// a run that is one long turn it skips silently when the newest tool batch alone exceeds
+		// its keepRecentTokens: it finds nothing to summarise and never fires
+		// session_before_compact. Same rule, same numbers; pi-clm only stops missing it.
+		if (editingMode === "clm" && nativeCompaction === "auto" && state.enabled && !autoCompact && piCompaction?.enabled) {
+			startAutoCompactFromPiRule(ctx, modelEffectiveMessages);
+		}
+		// Pending automatic compaction (#39): ask on every request until the model's edit is
+		// accepted, with the size of this request.
+		if (editingMode === "clm" && autoCompact && state.revision === autoCompact.revision) {
+			const prompt = autoCompactPrompt(ctx, estimateRequestTokens(ctx, modelEffectiveMessages, notices), autoCompact.threshold);
+			if (prompt) notices.push(prompt);
+		}
 		for (const notice of notices) {
 			output.push({
 				role: "custom",
@@ -1540,10 +1715,35 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				rawMessages.length,
 			);
 		}
+		if (autoCompact) {
+			autoCompact.requests += 1;
+			// The reported size is the previous request's, so it counts only if that request
+			// already carried an edit accepted after the prompt: then the compaction did its job.
+			const reported = lastProviderReportedTokens(rawMessages);
+			if (compactionThreshold !== undefined && reported !== undefined && reported.tokens < compactionThreshold &&
+				lastRequestRevision !== undefined && lastRequestRevision > autoCompact.revision) {
+				autoCompact = undefined;
+			}
+		}
+		lastRequestRevision = state.revision;
 		return { messages: asAgentMessages(output) };
 	});
 
+	// Pi's compaction summarizes the raw session history since its last compaction, which still
+	// holds everything the model's edits removed: in long CLM runs many times the window, so the
+	// summary request itself overflows and the run dies (830-question run: 22 of 25 deaths).
+	// Whenever Pi's compaction goes ahead, pi-clm builds it from the view the model actually has.
 	pi.on("session_before_compact", async (event, ctx) => {
+		const decision = await decideCompaction(event, ctx);
+		if (decision) return decision;
+		return compactEditedView(event, ctx);
+	});
+
+	/** Whether Pi's compaction may run (`undefined`) or is cancelled. */
+	async function decideCompaction(
+		event: SessionBeforeCompactEvent,
+		ctx: ExtensionContext,
+	): Promise<{ cancel: true } | undefined> {
 		if (editingMode !== "clm" || nativeCompaction === "on" || event.reason === "manual") return undefined;
 		if (nativeCompaction === "off") {
 			queueOutcomeNotice(
@@ -1552,23 +1752,216 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			ctx.ui.notify(`pi-clm: cancelled Pi's ${event.reason} compaction (PI_CLM_NATIVE_COMPACTION=off).`, "info");
 			return { cancel: true };
 		}
-		// auto: Pi measures the raw transcript, which CLM never shrinks, and its summary keeps
-		// ~20k recent raw tokens — on a small window that re-admits more than the projection
-		// held and discards the model's edits. While pi-clm has a budget to enforce, the
-		// overflow guard is the substitute for threshold compaction; only overflow recovery
-		// (after a provider-side failure) is left to Pi as the last resort.
+		// auto (#39): Pi decides when to compact; pi-clm only changes what the compaction is.
+		// After an overflow error the request has already failed, and /clm-compact would need
+		// one more request with the same context, so Pi's own compaction runs.
 		if (event.reason !== "threshold") return undefined;
-		const resolved = resolveBudget(budgetPolicy, ctx.model?.contextWindow);
-		if (!resolved || overflowGuard.mode === "off") return undefined;
-		const effective = currentContextView
-			? calibrator.apply(estimateTextTokens(ctx.getSystemPrompt?.() ?? "") + currentContextView.effectiveTokens)
-			: undefined;
-		ctx.ui.notify(
-			`pi-clm: cancelled Pi's threshold compaction (raw-history based); the effective context is ~${effective?.toLocaleString("en-US") ?? "?"} tokens and the overflow guard enforces ${overflowGuardLimit(resolved.budget, resolved.reserve, ctx.model?.contextWindow).toLocaleString("en-US")}.`,
-			"info",
-		);
+		const window = ctx.model?.contextWindow;
+		const reserve = event.preparation?.settings?.reserveTokens;
+		if (!window || typeof reserve !== "number" || !state.enabled) return undefined;
+		const threshold = window - reserve;
+		compactionThreshold = threshold;
+		piCompaction = { enabled: true, reserveTokens: reserve };
+		// Pi's size is the last reply's reported prompt and output plus an estimate of what came
+		// after it. That is right for pi-clm too unless an edit was accepted since that reply:
+		// then the usage describes the old, larger context, and the edited request is estimated.
+		// If the edit cannot be placed on the session's messages, Pi's (stale, larger) size is the
+		// safe one: never the raw history.
+		const editedSinceReply = lastRequestRevision !== undefined && state.revision !== lastRequestRevision;
+		const piSize = typeof event.preparation?.tokensBefore === "number" ? event.preparation.tokensBefore : undefined;
+		const estimated = editedSinceReply ? estimateNextRequestFromSession(ctx) : undefined;
+		const size = estimated ?? piSize;
+		if (size === undefined) return undefined;
+		const sizeSource = estimated !== undefined ? "estimate" : "pi";
+		// A false alarm: the edited context is already under Pi's threshold.
+		if (estimated !== undefined && size < threshold) return { cancel: true };
+		const prompt = autoCompactPrompt(ctx, size, threshold);
+		// The next request carries the prompt with this context: if it would not fit, the model
+		// cannot compact in it, and Pi's summary is the only way left. Checked on every event,
+		// not only the first: while the model ignores the prompt the context keeps growing, and
+		// Pi should compact before the request that would be rejected, not after it.
+		const fits = prompt !== undefined && size + estimateTextTokens(prompt) + AUTO_COMPACT_HEADROOM <= window;
+		if (autoCompact) {
+			// The compaction turn itself carries the full context, so its size says nothing yet;
+			// only an edit accepted since the prompt shows whether it helped (if it did, the
+			// false-alarm check above has cancelled).
+			const edited = state.revision !== autoCompact.revision;
+			if (fits && !edited && autoCompact.requests < AUTO_COMPACT_PATIENCE) return { cancel: true };
+			recordCompaction(ctx, "pi-compaction", size, sizeSource, threshold);
+			ctx.ui.notify(
+				fits
+					? "pi-clm: the model's compaction did not bring the context under the window threshold; Pi's compaction runs."
+					: `pi-clm: the model has not compacted and the next request (~${formatTokens(size)} of ${formatTokens(window)}) would not fit; Pi's compaction runs.`,
+				"warning",
+			);
+			return undefined;
+		}
+		if (!prompt || !fits) {
+			recordCompaction(ctx, "pi-compaction", size, sizeSource, threshold);
+			ctx.ui.notify(`pi-clm: the context (~${formatTokens(size)} of ${formatTokens(window)}) leaves no room for the model to compact it; Pi's compaction runs.`, "warning");
+			return undefined;
+		}
+		// The prompt is not sent as a message: the context hook adds it to every request, as a
+		// notice, until an edit is accepted (see there). Mid-run that is the very next request
+		// (Pi checks the threshold just before it); between runs, the next user prompt's. No
+		// run is started for it, nothing waits in a queue, and nothing is left over once the
+		// context is compacted.
+		autoCompact = { revision: state.revision, requests: 0, threshold };
+		recordCompaction(ctx, "clm-compact", size, sizeSource, threshold);
+		ctx.ui.notify(`pi-clm: the context is near the window (~${formatTokens(size)} of ${formatTokens(window)}); asking the model to compact it instead of Pi's summary.`, "info");
 		return { cancel: true };
-	});
+	}
+
+	/**
+	 * Pi's compaction, built from pi-clm's view instead of the raw history: the live conversation
+	 * with the saved edit applied (and tool results capped), cut by Pi's own keep-recent rule but
+	 * never inside what the edit covers, summarized by Pi's own `compact()`. Pi stores the result
+	 * as any compaction, and the `session_compact` handler resets the projection as before.
+	 * `undefined` (Pi summarizes the raw history, as before) when pi-clm's view is the raw
+	 * history anyway, or when the view cannot be built or summarized; the latter is recorded.
+	 */
+	async function compactEditedView(
+		event: SessionBeforeCompactEvent,
+		ctx: ExtensionContext,
+	): Promise<{ compaction: CompactionResult } | { cancel: true } | undefined> {
+		if (editingMode !== "clm" || !state.enabled || nativeCompaction === "off") return undefined;
+		const preparation = event.preparation;
+		const entries = event.branchEntries;
+		if (!preparation || !Array.isArray(entries)) return undefined;
+		const window = ctx.model?.contextWindow;
+		// When pi-clm cannot build the summary, Pi's own summary of the raw history is the last
+		// resort, but only if that request can fit: a raw history larger than the window is
+		// certain to fail and would cost one more request. Recorded either way.
+		const rawFallback = (why: string): { cancel: true } | undefined => {
+			const rawTokens = [...(preparation.messagesToSummarize ?? []), ...(preparation.turnPrefixMessages ?? [])]
+				.reduce((total, message) => total + estimateTokens(message), 0);
+			const rawFits = !window || rawTokens < window;
+			pi.appendEntry(LIVE_CONTEXT_COMPACTION, {
+				version: 1,
+				kind: "pi-compaction-raw",
+				revision: state.revision,
+				reason: event.reason,
+				why,
+				rawTokens,
+				outcome: rawFits ? "pi-summarizes-raw" : "cancelled",
+				window,
+				at: new Date().toISOString(),
+			});
+			ctx.ui.notify(
+				rawFits
+					? `pi-clm: Pi's compaction summarizes the raw history (${why}).`
+					: `pi-clm: Pi's compaction was cancelled: ${why}, and the raw history (~${formatTokens(rawTokens)}) cannot fit a summary request.`,
+				"warning",
+			);
+			return rawFits ? undefined : { cancel: true };
+		};
+
+		const file = sessionRawMessages(ctx);
+		const live = liveConversationFromSession(file);
+		const placed = projectedSessionMessages(ctx, live) ?? (live === file ? undefined : projectedSessionMessages(ctx, file));
+		if (!placed) return state.checkpoint ? rawFallback("the saved edit could not be placed") : undefined;
+		const viewOf = (messages: LiveContextMessage[]) => {
+			const visible = selectContextVisibleMessages(messages);
+			return editingMode === "clm" ? capObservations(visible, observationCap) : visible;
+		};
+		const raw = selectContextVisibleMessages(live);
+		const view = viewOf([...placed.messages, ...placed.suffix]);
+		if (!state.checkpoint && sameMessageSequence(raw, view)) return undefined;
+
+		// The cut: Pi's keep-recent rule, searched only among the entries after the edit's source,
+		// so no raw message an edit removed comes back as kept history. Pi's rule returns the start
+		// of the range when the range holds no valid cut point, which can be a tool result whose
+		// call would be summarized away (an orphan the provider rejects): the cut then moves to
+		// the next valid point, and with none left everything is summarized and nothing is kept.
+		const entryIndexOf = (message: LiveContextMessage | undefined): number => {
+			if (!message) return -1;
+			const key = JSON.stringify(message);
+			for (let index = entries.length - 1; index >= 0; index--) {
+				const entry = entries[index] as { type?: string; message?: LiveContextMessage };
+				if (entry.type !== "message" || !entry.message) continue;
+				if (entry.message === message || (entry.message.role === message.role && entry.message.timestamp === message.timestamp && JSON.stringify(entry.message) === key)) return index;
+			}
+			return -1;
+		};
+		const isCutPoint = (entry: { type?: string; message?: { role?: string } } | undefined) =>
+			!!entry && ((entry.type === "message" && entry.message?.role !== "toolResult" && entry.message?.role !== "system") || entry.type === "custom_message" || entry.type === "branch_summary");
+		let suffixStart = entries.length;
+		if (placed.suffix.length > 0) {
+			suffixStart = entryIndexOf(placed.suffix[0]);
+			if (suffixStart < 0) return rawFallback("the edit's end was not found in the session");
+		}
+		const keepRecent = preparation.settings?.keepRecentTokens ?? DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
+		let cutIndex = suffixStart < entries.length ? Math.max(suffixStart, findCutPoint(entries, suffixStart, entries.length, keepRecent).firstKeptEntryIndex) : entries.length;
+		while (cutIndex < entries.length && !isCutPoint(entries[cutIndex])) cutIndex++;
+		const firstKept = cutIndex < entries.length ? (entries[cutIndex] as { id?: string; message?: LiveContextMessage }) : undefined;
+		if (firstKept && !firstKept.id) return rawFallback("no entry to keep from");
+		// Everything before the first kept message, in pi-clm's view: the edited prefix and the
+		// raw messages after it up to the cut (all of them when nothing is kept).
+		const keptMessage = firstKept?.message;
+		const keptInSuffix = keptMessage
+			? placed.suffix.findIndex((message) => message === keptMessage || (message.role === keptMessage.role && message.timestamp === keptMessage.timestamp))
+			: -1;
+		if (firstKept && keptInSuffix < 0) return rawFallback("the cut was not found in pi-clm's view");
+		const toSummarize = viewOf([...placed.messages, ...(keptInSuffix >= 0 ? placed.suffix.slice(0, keptInSuffix) : placed.suffix)]);
+		if (toSummarize.length === 0) return undefined;
+
+		const viewPreparation = {
+			...preparation,
+			firstKeptEntryId: firstKept?.id ?? preparation.firstKeptEntryId,
+			messagesToSummarize: asAgentMessages(toSummarize),
+			turnPrefixMessages: [],
+			isSplitTurn: false,
+			// An earlier summary is part of the view when the model kept it.
+			previousSummary: undefined,
+		};
+		try {
+			const result = await (options.summarizeCompaction ?? piSummarize)(viewPreparation, ctx, { customInstructions: event.customInstructions, signal: event.signal });
+			if (!result?.summary?.trim()) return rawFallback("the summary came back empty");
+			// The size compacted is the view's (what the model saw), not the raw history's.
+			const tokensBefore = estimateRequestTokens(ctx, view);
+			pi.appendEntry(LIVE_CONTEXT_COMPACTION, {
+				version: 1,
+				kind: "pi-compaction-view",
+				revision: state.revision,
+				reason: event.reason,
+				summarizedMessages: toSummarize.length,
+				summarizedTokens: estimateLiveContextTokens(toSummarize),
+				tokensBefore,
+				rawTokensBefore: preparation.tokensBefore,
+				keptFrom: firstKept?.id ?? null,
+				window,
+				at: new Date().toISOString(),
+			});
+			// Nothing kept: keep from this record, which holds no context message, so the context
+			// after the compaction is the summary alone (in Pi 0.85 and 1.8 alike).
+			const firstKeptEntryId = firstKept?.id ?? ctx.sessionManager.getLeafId();
+			if (!firstKeptEntryId) return rawFallback("no entry to keep from");
+			ctx.ui.notify(`pi-clm: Pi's compaction summarized the edited context (${toSummarize.length} messages), not the raw history.`, "info");
+			// Everything compact() returns (its details, the file lists, included); the cut and the
+			// size are pi-clm's.
+			return { compaction: { ...result, firstKeptEntryId, tokensBefore } };
+		} catch (error) {
+			if (event.signal?.aborted) return undefined;
+			return rawFallback(`the summary failed: ${(error instanceof Error ? error.message : String(error)).slice(0, 160)}`);
+		}
+	}
+
+	/** Pi's own summary call, with the session's model and auth, as Pi makes it. */
+	async function piSummarize(
+		preparation: Parameters<typeof compact>[0],
+		ctx: ExtensionContext,
+		{ customInstructions, signal }: { customInstructions?: string; signal?: AbortSignal },
+	): Promise<CompactionResult> {
+		const model = ctx.model;
+		if (!model) throw new Error("no model");
+		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+		if (!auth.ok) throw new Error(auth.error);
+		// A null header value means "leave this header out".
+		const headers = auth.headers
+			? Object.fromEntries(Object.entries(auth.headers).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
+			: undefined;
+		return compact(preparation, model, auth.apiKey, headers, customInstructions, signal, ctx.thinkingLevel, undefined, auth.env);
+	}
 
 	pi.on("turn_start", () => {
 		mirrorMutationSeen = false;
@@ -1629,6 +2022,22 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		maxTokensLifts += 1;
 		return patched;
 	});
+
+	// Prefix-reuse records (src/stats.ts): observe each payload as sent, and record the prefix it
+	// reused when its reply ends. Accounting only — these handlers never return a change.
+	if (recorder) {
+		pi.on("before_provider_request", (event) => {
+			recorder.observeRequest(event.payload, Date.now());
+			return undefined;
+		});
+
+		pi.on("message_end", (event) => {
+			const message = event.message as { role?: string; usage?: ResponseUsage; timestamp?: number };
+			if (message?.role !== "assistant") return undefined;
+			pi.appendEntry(STATS_ENTRY, recorder.observeResponse(message.usage, message.timestamp, Date.now()));
+			return undefined;
+		});
+	}
 
 	pi.on("tool_result", (event, ctx) => {
 		if (!sizeTrailer || !state.enabled) return undefined;
@@ -1781,6 +2190,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	});
 
 	pi.on("session_compact", async (_event, ctx) => {
+		autoCompact = undefined;
 		persist(resetProjectionState(state, "Projection reset after native Pi compaction."));
 		lifecycleEpoch++;
 		turnBaseline = undefined;
@@ -1789,6 +2199,23 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		projectionReplaced = true;
 		queueOutcomeNotice("Native Pi compaction became the new raw context baseline.");
 		updateStatus(ctx);
+	});
+
+	// A failed Pi compaction (its summary request refused or cut off, for example) leaves no
+	// trace in the session, so it is recorded here, always, beside the fallbacks above. A
+	// cancel (pi-clm's own, or the user's abort) is not a failure.
+	pi.on("session_compact_failed", (event, ctx) => {
+		if (event.aborted) return;
+		pi.appendEntry(LIVE_CONTEXT_COMPACTION, {
+			version: 1,
+			kind: "pi-compaction-failed",
+			revision: state.revision,
+			reason: event.reason,
+			willRetry: event.willRetry,
+			...(event.errorMessage ? { error: event.errorMessage.slice(0, 200) } : {}),
+			window: ctx.model?.contextWindow,
+			at: new Date().toISOString(),
+		});
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {

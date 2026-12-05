@@ -1,11 +1,11 @@
 /**
  * CLM settings: one table of the knobs the plugin exposes, their defaults (from the
- * environment at load, see `index.ts`), per-session overrides made from the panel or
+ * settings file and the environment at load, see `index.ts`), per-session overrides made from the panel or
  * `/clm config`, and how each is shown and parsed.
  *
  * Overrides are saved as a session entry (`pi-clm-settings`), so they are branch-local
- * and survive resume and `/reload` like the projection itself; environment variables
- * remain the defaults for new sessions.
+ * and survive resume and `/reload` like the projection itself; the settings file and
+ * environment variables remain the defaults for new sessions.
  */
 
 import { basename } from "node:path";
@@ -18,10 +18,15 @@ export const CLM_SETTINGS_ENTRY = "pi-clm-settings";
 export interface ClmSettings {
 	/** Context budget in tokens; undefined follows the model window. */
 	budget?: number;
+	/**
+	 * Context budget as a percentage (0, 100] of the model's context window, e.g. 80 means
+	 * 80% of the window. Mutually exclusive with `budget`: setting one unsets the other, and
+	 * the effective budget is floor(window × percent / 100) when the window is known.
+	 */
+	budgetPercent?: number;
 	reserve: number;
 	/** Reminder fractions of the budget; empty disables reminders (including the reserve one). */
 	reminders: number[];
-	guard: "withhold" | "off";
 	compaction: "auto" | "off" | "on";
 	/** Characters kept per tool result; undefined disables the cap. */
 	cap?: number;
@@ -45,7 +50,7 @@ export interface ClmSettingsEntry {
 }
 
 export function defaultClmSettings(input: {
-	budget?: { contextBudget?: number; reserve?: number; remindAtFractions?: readonly number[] };
+	budget?: { contextBudget?: number; contextBudgetPercent?: number; reserve?: number; remindAtFractions?: readonly number[] };
 	overflow?: { mode?: "withhold" | "off" };
 	nativeCompaction?: "auto" | "off" | "on";
 	observationCap?: { maxCharacters?: number; headFraction?: number };
@@ -56,9 +61,9 @@ export function defaultClmSettings(input: {
 }): ClmSettings {
 	return {
 		budget: input.budget?.contextBudget,
+		budgetPercent: input.budget?.contextBudgetPercent,
 		reserve: input.budget?.reserve ?? DEFAULT_BUDGET_POLICY.reserve,
 		reminders: [...(input.budget?.remindAtFractions ?? DEFAULT_BUDGET_POLICY.remindAtFractions)],
-		guard: input.overflow?.mode ?? "withhold",
 		compaction: input.nativeCompaction ?? "auto",
 		cap: input.observationCap?.maxCharacters,
 		capHead: input.observationCap?.headFraction ?? DEFAULT_OBSERVATION_CAP.headFraction,
@@ -71,6 +76,11 @@ export function defaultClmSettings(input: {
 
 export function applyOverrides(base: ClmSettings, overrides: ClmSettingsOverrides): ClmSettings {
 	const next: ClmSettings = { ...base, reminders: [...base.reminders] };
+	// The two budget forms exclude each other. A saved override of one form (sessions saved
+	// before percentages existed store only `budget`) replaces a default of the other.
+	// One form replaces the other unless the overrides set both (a key present but undefined counts as unset).
+	if (typeof overrides.budget === "number" && overrides.budgetPercent === undefined) next.budgetPercent = undefined;
+	if (typeof overrides.budgetPercent === "number" && overrides.budget === undefined) next.budget = undefined;
 	for (const [key, value] of Object.entries(overrides) as [keyof ClmSettings, unknown][]) {
 		if (value === undefined) continue;
 		(next as unknown as Record<string, unknown>)[key] = value === null ? undefined : value;
@@ -86,12 +96,12 @@ export function isClmSettingsEntry(value: unknown): value is ClmSettingsEntry {
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const isPath = (value: unknown) => value === null || (typeof value === "string" && value.trim() !== "");
 
-/** What each stored override may hold; the same limits the budget, cap and guard resolvers enforce. */
+/** What each stored override may hold; the same limits the budget and cap resolvers enforce. */
 const VALID_OVERRIDE: Record<keyof ClmSettings, (value: unknown) => boolean> = {
 	budget: (value) => value === null || (isNumber(value) && value > 0),
+	budgetPercent: (value) => value === null || (isNumber(value) && value > 0 && value <= 100),
 	reserve: (value) => isNumber(value) && value >= 0,
 	reminders: (value) => Array.isArray(value) && value.every((fraction) => isNumber(fraction) && fraction > 0 && fraction < 1),
-	guard: (value) => value === "withhold" || value === "off",
 	compaction: (value) => value === "auto" || value === "off" || value === "on",
 	cap: (value) => value === null || (isNumber(value) && value >= 200),
 	capHead: (value) => isNumber(value) && value > 0 && value <= 1,
@@ -105,12 +115,15 @@ const VALID_OVERRIDE: Record<keyof ClmSettings, (value: unknown) => boolean> = {
  * The well-formed part of a stored override set, and the names of anything else (dropped).
  * A session entry from another version or a hand edit must not break session start.
  */
+const RETIRED_OVERRIDES = new Set(["guard"]);
+
 export function sanitizeOverrides(raw: unknown): { overrides: ClmSettingsOverrides; ignored: string[] } {
 	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return { overrides: {}, ignored: raw == null ? [] : ["overrides"] };
 	const overrides: Record<string, unknown> = {};
 	const ignored: string[] = [];
 	for (const [key, value] of Object.entries(raw)) {
-		if (value === undefined) continue;
+		// Settings that no longer exist (the overflow guard, #39) are dropped without a warning.
+		if (value === undefined || RETIRED_OVERRIDES.has(key)) continue;
 		if (Object.hasOwn(VALID_OVERRIDE, key) && VALID_OVERRIDE[key as keyof ClmSettings](value)) overrides[key] = value;
 		else ignored.push(key);
 	}
@@ -131,7 +144,7 @@ export function parseTokenCount(text: string): number {
 	return Math.round(value);
 }
 
-function parseOnOff(text: string, name: string): boolean {
+export function parseOnOff(text: string, name: string): boolean {
 	const value = text.trim().toLowerCase();
 	if (["on", "true", "1", "yes"].includes(value)) return true;
 	if (["off", "false", "0", "no"].includes(value)) return false;
@@ -178,16 +191,27 @@ export const CLM_SETTINGS: readonly ClmSettingDescriptor[] = [
 	{
 		key: "budget",
 		label: "Budget",
-		description: "Token budget reminders and the overflow guard measure against. Type a number (200k) or \"window\" to follow the model. Env: PI_CLM_BUDGET.",
-		placeholder: "200k, or window",
-		format: (settings, { modelWindow }) =>
-			settings.budget !== undefined
-				? formatTokens(settings.budget)
-				: `model window${modelWindow ? ` (${formatTokens(modelWindow)})` : ""}`,
+		description: "Token budget the reminders measure against. Type a number (200k), a percentage of the model window (80%), or \"window\" to follow the model. Env: PI_CLM_BUDGET.",
+		placeholder: "200k, 80%, or window",
+		format: (settings, { modelWindow }) => {
+			if (settings.budgetPercent !== undefined) {
+				const effective = modelWindow ? Math.floor((modelWindow * settings.budgetPercent) / 100) : undefined;
+				return `${settings.budgetPercent}% of window${effective !== undefined ? ` (${formatTokens(effective)})` : ""}`;
+			}
+			if (settings.budget !== undefined) return formatTokens(settings.budget);
+			return `model window${modelWindow ? ` (${formatTokens(modelWindow)})` : ""}`;
+		},
 		parse: (text) => {
 			const value = text.trim().toLowerCase();
-			if (["window", "model", "default", "off", ""].includes(value)) return { budget: null };
-			return { budget: parseTokenCount(value) };
+			if (["window", "model", "default", "off", ""].includes(value)) return { budget: null, budgetPercent: null };
+			if (value.endsWith("%")) {
+				const percent = Number(value.slice(0, -1).trim());
+				if (!Number.isFinite(percent) || percent <= 0 || percent > 100) {
+					throw new Error(`budget percent must be in (0, 100], got "${text}"`);
+				}
+				return { budget: null, budgetPercent: percent };
+			}
+			return { budget: parseTokenCount(value), budgetPercent: null };
 		},
 	},
 	{
@@ -207,17 +231,9 @@ export const CLM_SETTINGS: readonly ClmSettingDescriptor[] = [
 		parse: (text) => ({ reminders: parseReminders(text) }),
 	},
 	{
-		key: "guard",
-		label: "Overflow guard",
-		description: "Above budget − reserve, withhold the oldest tool results (full text saved to files) so the request fits. Env: PI_CLM_OVERFLOW.",
-		choices: ["on", "off"],
-		format: (settings) => (settings.guard === "withhold" ? "on" : "off"),
-		parse: (text) => ({ guard: parseOnOff(text.replace(/^withhold$/i, "on"), "overflow guard") ? "withhold" : "off" }),
-	},
-	{
 		key: "compaction",
 		label: "Pi compaction",
-		description: "auto: pause Pi's automatic compaction while the guard enforces the budget · off: always pause · on: Pi default. Manual /compact always works. Env: PI_CLM_NATIVE_COMPACTION.",
+		description: "auto: at Pi's threshold the model compacts its own context first, Pi's compaction is the fallback · off: always cancel · on: Pi default. Manual /compact always works. Env: PI_CLM_NATIVE_COMPACTION.",
 		choices: ["auto", "off", "on"],
 		format: (settings) => settings.compaction,
 		parse: (text) => {
@@ -295,8 +311,6 @@ const ALIASES: Record<string, ClmSettingKey> = {
 	reserve: "reserve",
 	reminders: "reminders",
 	remind: "reminders",
-	guard: "guard",
-	overflow: "guard",
 	compaction: "compaction",
 	cap: "cap",
 	observation: "cap",
@@ -310,7 +324,7 @@ const ALIASES: Record<string, ClmSettingKey> = {
 
 /** Keys users type in `/clm config <key> <value>`. */
 export const CLM_SETTING_COMMAND_KEYS = [
-	"budget", "reserve", "reminders", "guard", "compaction", "cap", "steering", "one-tool", "trailer", "compact-prompt",
+	"budget", "reserve", "reminders", "compaction", "cap", "steering", "one-tool", "trailer", "compact-prompt",
 ] as const;
 
 export function settingDescriptor(name: string): ClmSettingDescriptor | undefined {

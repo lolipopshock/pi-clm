@@ -24,6 +24,10 @@ pi install git:github.com/lolipopshock/pi-clm
 pi -e git:github.com/lolipopshock/pi-clm
 ```
 
+Developed and tested on Pi 1.8.0, which we recommend. pi-clm also runs on Pi 0.85.0 and later,
+but on Pi 0.85 a very large tool result near the context window can end a run with a
+context-length error, because Pi's own compaction does not always run there.
+
 ## Quick start
 
 | command | what it does |
@@ -40,7 +44,8 @@ zooms the chart, `Enter` opens the selection, `q` closes.
 ## Docs
 
 - [How it works](docs/how-it-works.md) — the mirror, what runs without the model, the panel, safety.
-- [Configuration](docs/configuration.md) — budget, reserve, reminders, guard, steering and the other settings.
+- [Configuration](docs/configuration.md) — budget, reserve, reminders, steering and the other settings.
+- [RL training](docs/examples/rl-training.md) — rollout cost computed from the session file after the run, and the success-gated efficiency advantage.
 - [Architecture](docs/architecture.md) — the system as implemented, design notes, known limitations.
 - [Development](docs/development.md) — setup, checks, releasing.
 
