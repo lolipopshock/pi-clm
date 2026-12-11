@@ -518,7 +518,7 @@ export function applyContextDocument(
 	const metadataLine = snapshot.text.split("\n")[0] ?? "";
 	// CLM: a file with no current block headers at all is the model replacing its whole
 	// context with free text (the paper's "collapse to a summary" move). Accept it as one
-	// notes block, keeping the first user turn so the task statement survives.
+	// notes block, keeping the first and latest user turns so the task and current request survive.
 	if (options.editingMode === "clm" && parsed.blocks.length === 0 && editedText.trim().length > 0) {
 		const body = unescapeStructuralLines(
 			editedText
@@ -532,7 +532,9 @@ export function applyContextDocument(
 		const candidateOrigins: Array<{ sourceIndex?: number; kind: ContextEditSourceKind | "added" }> = [];
 		const removedSourceIndexes = new Set<number>();
 		const firstUserIndex = snapshot.messages.findIndex((message) => message.role === "user");
+		let lastUserIndex = -1;
 		for (const [index, message] of snapshot.messages.entries()) {
+			if (message.role === "user") lastUserIndex = index;
 			if (index === firstUserIndex) {
 				candidate.push(message);
 				candidateOrigins.push({ sourceIndex: index, kind: "kept" });
@@ -542,10 +544,19 @@ export function applyContextDocument(
 		}
 		candidate.push(contextNote(body, undefined, "notes"));
 		candidateOrigins.push({ kind: "added" });
+		if (lastUserIndex > firstUserIndex) {
+			candidate.push(snapshot.messages[lastUserIndex]!);
+			candidateOrigins.push({ sourceIndex: lastUserIndex, kind: "kept" });
+			removedSourceIndexes.delete(lastUserIndex);
+		}
+		const placement =
+			lastUserIndex > firstUserIndex
+				? " between the first and latest user turns"
+				: firstUserIndex >= 0
+					? " after the first user turn"
+					: "";
 		diagnostics.push(
-			"Accepted a headerless rewrite: every block was replaced by one notes block" +
-				(firstUserIndex >= 0 ? " after the first user turn" : "") +
-				". To edit blocks individually, keep the [[CTX_TURN ...]] headers.",
+			`Accepted a headerless rewrite: every block was replaced by one notes block${placement}. To edit blocks individually, keep the [[CTX_TURN ...]] headers.`,
 		);
 		return finalize(candidate, candidateOrigins, removedSourceIndexes, diagnostics);
 	}

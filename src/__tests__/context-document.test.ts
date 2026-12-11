@@ -389,15 +389,16 @@ describe("nonce-bound framing", () => {
 
 		assert.equal(result.accepted, true, "all-stale CLM rewrite remains accepted");
 		assert.equal(result.changed, true);
-		assert.equal(result.messages.length, 2);
+		assert.equal(result.messages.length, 3);
 		assert.equal(result.messages[0], messages[0]);
 		assert.equal(result.messages[1].customType, "live-context-projection");
 		assert.equal(result.messages[1].content,
 			`[context role=notes]\n${staleHeaders[0]}\nKeep the task.\n\n${staleHeaders[1]}\nStale body.\n\n${staleHeaders[2]}\nContinue.`);
+		assert.equal(result.messages[2], messages[2]);
 		assert.deepEqual(result.editTrace?.sources, [
 			{ sourceIndex: 0, outputIndex: 0, kind: "kept" },
 			{ sourceIndex: 1, kind: "removed" },
-			{ sourceIndex: 2, kind: "removed" },
+			{ sourceIndex: 2, outputIndex: 2, kind: "kept" },
 		]);
 		assert.deepEqual(result.editTrace?.additions, [{ outputIndex: 1, kind: "added" }]);
 		assert.match(result.diagnostics.join(" "), /Accepted a headerless rewrite/);
