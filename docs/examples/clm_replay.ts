@@ -13,13 +13,14 @@
  *
  * What is rebuilt, with pi-clm's own code: Pi's context at the request (buildSessionContext),
  * the projection checkpoint in effect (reconstructLiveContextState + applyProjection), the
- * visible-message filter and the observation cap. What is not: the system prompt and tool
+ * visible-message filter, the observation cap, and anchored `live-context-notices` entries
+ * emitted before prior replies of the active revision. What is not: the system prompt and tool
  * definitions (one constant unit, as they normally do not change in a session; its size is
- * estimated from the first request, or given with --header-tokens), the per-request
- * notices pi-clm appends at the end (they never lead a later request, so they do not change the
- * reused prefix), managed continuity (reported as `continuity` when annotations were active),
- * and the rarer recoveries pi-clm makes on resume (a request whose checkpoint the replay
- * cannot apply is reported as `projection: "invalid"`, its numbers not exact).
+ * estimated from the first request, or given with --header-tokens), unanchored per-request
+ * trailing notices that did not precede an earlier reply, managed continuity (reported as
+ * `continuity` when annotations were active), and the rarer recoveries pi-clm makes on resume
+ * (a request whose checkpoint the replay cannot apply is reported as `projection: "invalid"`,
+ * its numbers not exact).
  *
  * Failed replies: Pi drops a failed reply from its live conversation when it retries it, but
  * keeps it in the session file, so the replay leaves out a failed reply followed by another
@@ -42,6 +43,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { buildSessionContext, convertToLlm, migrateSessionEntries, parseSessionEntries, type SessionEntry } from "@earendil-works/pi-coding-agent";
 
 import { activeContinuityAnnotations, reconstructLiveContextAnnotations } from "../../src/continuity.ts";
+import { reconstructAnchoredNotices, weaveAnchoredNotices } from "../../src/notice-anchors.ts";
 import { capObservations, resolveObservationCap } from "../../src/observation.ts";
 import { selectContextVisibleMessages } from "../../src/policy.ts";
 import { applyProjection, recoverProjectionAtEditBoundary, recoverProjectionFromRetryErrors, type ProjectionCheckpoint } from "../../src/projection.ts";
@@ -302,7 +304,19 @@ export function replay(text: string, options: { cap?: number; headerTokens?: num
 		}
 		messages = selectContextVisibleMessages(messages);
 		const cap = capFromSession(before, options.cap);
-		if (state.enabled) messages = capObservations(messages, resolveObservationCap({ maxCharacters: cap }));
+		if (state.enabled) {
+			messages = capObservations(messages, resolveObservationCap({ maxCharacters: cap }));
+			const anchored = reconstructAnchoredNotices(before as never);
+			const minRevision = state.checkpoint?.originRevision ?? state.revision;
+			// Temporarily append this request's reply so notices anchored immediately before it
+			// are woven onto the tail of this request as well, matching what was actually sent.
+			const withCurrentReply = weaveAnchoredNotices(
+				[...messages, entry.message as unknown as LiveContextMessage],
+				anchored,
+				minRevision,
+			).messages;
+			messages = withCurrentReply.slice(0, -1);
+		}
 		const converted = messages.map(convertedMessage).filter((unit): unit is Converted => unit !== undefined);
 		const llm = converted.map((unit) => unit.llm);
 		const message = entry.message as { usage?: unknown; model?: string; stopReason?: string };

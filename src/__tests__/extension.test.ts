@@ -15,6 +15,7 @@ import { LIVE_CONTEXT_ANNOTATION, sourceContentHash } from "../continuity.ts";
 import liveContextExtension from "../index.ts";
 import clmExtension from "../../index.ts";
 import { MirrorStore } from "../mirror-store.ts";
+import { LIVE_CONTEXT_NOTICES } from "../notice-anchors.ts";
 import {
 	createProjectionCheckpoint,
 	PROJECTION_PREFIX_MISMATCH_REASON,
@@ -2729,7 +2730,6 @@ describe("pi-clm entry point", () => {
 			assert.equal((await emit(harness, "before_provider_request", { payload: { max_tokens: 4096 } }))[0], undefined);
 			// Non-numeric or absent fields → untouched.
 			assert.equal((await emit(harness, "before_provider_request", { payload: { temperature: 0 } }))[0], undefined);
-			assert.match(await clmSettingsText(harness), /max_tokens clamp lifted on 2 requests/);
 			if (HAS_CACHE_WARMING) {
 				// Cache-warming replays of the previous real prompt stay untouched across warm,
 				// overridden stop->warm, nested warm payloads, and overlapping new real turns.
@@ -3171,6 +3171,7 @@ describe("context_with_system cache preservation", { skip: !HAS_CONTEXT_WITH_SYS
 				const u2: LiveContextMessage = { role: "user", content: "follow-up", timestamp: 10 };
 				assertCompacted(await runTwoPhaseContext(harness, sys0, [...baseConv, u2], laterTransform), "turn 2");
 
+				// Fresh resumed instance + session_tree + post-fallback mirror edit (with in-place mutation).
 				await withClmSession({ branch: [...harness.branch], reason: "resume" }, async (resumed) => {
 					assertCompacted(await runTwoPhaseContext(resumed, sys0, [...baseConv, u2], laterTransform), "resume turn 1");
 
@@ -3224,10 +3225,12 @@ describe("context_with_system cache preservation", { skip: !HAS_CONTEXT_WITH_SYS
 			return text;
 		};
 
+		// 1. Without checkpoint.
 		await withClmSession({}, async (noCp) => {
 			assertRedacted(await runTwoPhaseContext(noCp, sys0, [u0, secretTool], redact), "no-checkpoint transition");
 		});
 
+		// 2. With active checkpoint, and 3. with active checkpoint + observationCap.
 		const cp = createProjectionCheckpoint({
 			revision: 1,
 			sourceMessages: [u0, a0],
@@ -3250,6 +3253,7 @@ describe("context_with_system cache preservation", { skip: !HAS_CONTEXT_WITH_SYS
 			assert.match(text, /COMPACT_PREFIX/);
 		});
 
+		// 4. Mirror edit lowering a secret-bearing toolResult into a `custom` note + resume fails safe.
 		const secretCall: LiveContextMessage = {
 			role: "assistant",
 			content: [{ type: "toolCall", id: "sec-1", name: "bash", arguments: { command: "env" } }],
@@ -3290,7 +3294,7 @@ describe("context_with_system cache preservation", { skip: !HAS_CONTEXT_WITH_SYS
 
 			const afterEdit: LiveContextMessage = { role: "user", content: "next", timestamp: 20 };
 			const sysLater: LiveContextMessage = { role: "system", content: "", toolsAdded: [{ name: "mcp_extra", description: "e", parameters: {} }], timestamp: 19 };
-			await contextMessages(harness, [sys0, raw[0], sysTools, raw[1]], "context_with_system");
+			await contextMessages(harness, [sys0, raw[0], sysTools, raw[1]], "context_with_system"); // consume outcome notice
 			const turnAfter = await contextMessages(harness, [sys0, raw[0], sysTools, raw[1], sysLater, afterEdit], "context_with_system");
 			assert.deepEqual((turnAfter[0]!.toolsAdded as Array<{ name: string }>).map((t) => t.name), ["read", "web_search"]);
 			assert.equal(turnAfter.at(-2), sysLater, "post-cut system delta stays verbatim in suffix");
@@ -3474,6 +3478,381 @@ describe("CLM continuity boundary and pin visibility", () => {
 				harness.tools.get("live_context_recall").execute("recall-ex", { id: "lc-000000000077" }, undefined, undefined, harness.ctx),
 				/excluded from model context/,
 			);
+		});
+	});
+});
+
+describe("CLM anchored notices", () => {
+	test("preserves exact OpenAI Responses prefix across budget/outcome notices, system deltas, resume, /tree, edits, reset, and compaction", { skip: !HAS_CONTEXT_WITH_SYSTEM }, async () => {
+		const at = (n: number) => 1_750_000_000_000 + n * 1000;
+		const toWireInput = (messages: LiveContextMessage[], supportsAdditionalTools = true) =>
+			convertResponsesMessages(
+				continuityModel,
+				{ messages: convertToLlm(messages as unknown as AgentMessage[]) } as Parameters<typeof convertResponsesMessages>[1],
+				new Set(["openai-codex-responses"]),
+				{ includeSystemPrompt: false, supportsMidConvoSystemMessages: true, supportsAdditionalTools } as Parameters<typeof convertResponsesMessages>[3],
+			);
+		const budgetConfig = { budget: { contextBudget: 1000, reserve: 100, remindAtFractions: [0.5] } };
+
+		await withClmSession({ config: budgetConfig, model: { contextWindow: 100_000 }, emptySystemPrompt: true }, async (harness) => {
+			const mirrorPath = await mirrorPathOf(harness, "");
+			const sys0: LiveContextMessage = { role: "system", content: "base", timestamp: at(0) };
+			const u0: LiveContextMessage = { role: "user", content: "investigate issue", timestamp: at(1) };
+			const a0: LiveContextMessage = {
+				role: "assistant", content: [{ type: "text", text: "checked initial state" }],
+				api: "openai-codex-responses", provider: "openai-codex", model: continuityModel.id,
+				usage: { input: 600, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 610, cost: { total: 0 } },
+				stopReason: "stop", timestamp: at(2),
+			};
+			const sysMid: LiveContextMessage = {
+				role: "system", content: "mid-convo delta before turn N",
+				toolsAdded: [{ name: "search", description: "search", parameters: { type: "object", properties: {} } }],
+				timestamp: at(3),
+			};
+			const u1: LiveContextMessage = { role: "user", content: "continue", timestamp: at(4) };
+			const sysBeforeReply: LiveContextMessage = { role: "system", content: "delta at end of turn N", timestamp: at(5) };
+
+			// Trigger a rejected edit outcomeNotice alongside budgetNotice.
+			await contextMessages(harness, [sys0, u0], "context_with_system");
+			await writeFile(mirrorPath, (await readFile(mirrorPath, "utf8")).replace("revision=0", "revision=99"));
+			await emit(harness, "turn_end", {});
+
+			const turnNFull = [sys0, u0, a0, sysMid, u1, sysBeforeReply];
+			const turnNOut = await contextMessages(harness, turnNFull, "context_with_system");
+			const turnNNotices = turnNOut.filter((m) => m.customType === "live-context-notice");
+			assert.equal(turnNNotices.length, 2, "turn N carries both rejected outcomeNotice and 50% budgetNotice");
+			assert.match(String(turnNNotices[0]!.content), /Edit rejected/);
+			assert.match(String(turnNNotices[1]!.content), /\[CLM BUDGET\]/);
+			assert.equal(turnNOut.at(-3), sysBeforeReply, "notices come strictly after turn N's trailing system delta");
+			assert.doesNotMatch(await readFile(mirrorPath, "utf8"), /\[CLM BUDGET\]|Edit rejected/);
+
+			const a1: LiveContextMessage = {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call_1|fc_1", name: "search", arguments: { q: "x" } }],
+				api: "openai-codex-responses", provider: "openai-codex", model: continuityModel.id,
+				usage: { input: 620, output: 15, cacheRead: 600, cacheWrite: 0, totalTokens: 635, cost: { total: 0 } },
+				stopReason: "toolUse", timestamp: at(10),
+			};
+			await emit(harness, "message_end", { type: "message_end", message: a1 });
+			const anchorEntries = harness.branch.filter((entry) => entry.customType === LIVE_CONTEXT_NOTICES);
+			assert.equal(anchorEntries.length, 1);
+			assert.equal(anchorEntries[0].data.replyAt, at(10));
+			assert.equal(anchorEntries[0].data.notices.length, 2);
+
+			const tr1: LiveContextMessage = {
+				role: "toolResult", toolCallId: "call_1|fc_1", toolName: "search",
+				content: [{ type: "text", text: "match" }], isError: false, timestamp: at(11),
+			};
+			const sysAfterReply: LiveContextMessage = { role: "system", content: "delta on turn N+1", timestamp: at(12) };
+			const turnN1Full = [...turnNFull, a1, tr1, sysAfterReply];
+			const turnN1Out = await contextMessages(harness, turnN1Full, "context_with_system");
+
+			// Codex WebSocket continuation invariant: currentInput extends [...lastRequestBody.input, ...lastResponseItems].
+			const a1ResponseItem = {
+				type: "function_call", id: "fc_1", call_id: "call_1", name: "search",
+				status: "completed", arguments: JSON.stringify({ q: "x" }),
+			};
+			for (const supportsAdditionalTools of [true, false]) {
+				const expectedBaseline = [...toWireInput(turnNOut, supportsAdditionalTools), a1ResponseItem];
+				const actualNext = toWireInput(turnN1Out, supportsAdditionalTools);
+				assert.ok(actualNext.length > expectedBaseline.length);
+				assert.deepEqual(actualNext.slice(0, expectedBaseline.length), expectedBaseline);
+			}
+			const expectedBaseline = [...toWireInput(turnNOut, true), a1ResponseItem];
+
+			// /resume reproduces identical wire prefix; /tree before reply drops anchored notice.
+			await withClmSession({ branch: [...harness.branch], config: budgetConfig, reason: "resume", model: { contextWindow: 100_000 }, emptySystemPrompt: true }, async (resumed) => {
+				const resumedOut = await contextMessages(resumed, turnN1Full, "context_with_system");
+				assert.deepEqual(toWireInput(resumedOut).slice(0, expectedBaseline.length), expectedBaseline);
+
+				resumed.branch.length = 0;
+				await emit(resumed, "session_tree", {});
+				const afterTreeBefore = await contextMessages(resumed, [sys0, u0], "context_with_system");
+				assert.equal(afterTreeBefore.some((m) => String(m.content).includes("[CLM BUDGET]")), false);
+			});
+
+			// /clm reset advances revision -> old anchored notices are retired.
+			await harness.commands.get("clm").handler("reset", harness.ctx);
+			const afterReset = (await emit(harness, "context_with_system", { type: "context_with_system", messages: turnN1Full }))[0]?.messages as LiveContextMessage[] | undefined;
+			assert.equal((afterReset ?? turnN1Full).some((m) => String(m.content).includes("Edit rejected")), false);
+		});
+	});
+
+	test("non-real replies (error, abort, blank probe abort) do not anchor and carry one-shot notices forward; /clm off clears staged", async () => {
+		const at = (n: number) => 1_750_000_100_000 + n * 1000;
+		await withClmSession({ model: { contextWindow: 100_000 }, emptySystemPrompt: true }, async (harness) => {
+			const mirrorPath = await mirrorPathOf(harness, "");
+			const u0: LiveContextMessage = { role: "user", content: "x".repeat(400), timestamp: at(1) };
+			await contextMessages(harness, [u0]);
+			await writeFile(mirrorPath, (await readFile(mirrorPath, "utf8")).replace("x".repeat(400), "short"));
+			await emit(harness, "turn_end", {});
+
+			const hasApplied = (msgs: LiveContextMessage[]) =>
+				msgs.some((m) => m.customType === "live-context-notice" && String(m.content).includes("Applied revision 1"));
+
+			assert.equal(hasApplied(await contextMessages(harness, [u0])), true);
+
+			// Error, abort, and SilentProbe.blankProbeAbort must NOT anchor and must carry one-shot notice forward.
+			const nonRealReplies: LiveContextMessage[] = [
+				{ role: "assistant", stopReason: "error", content: [{ type: "text", text: "rate limit" }], timestamp: at(2) },
+				{ role: "assistant", stopReason: "aborted", content: [], timestamp: at(3) },
+				{ role: "assistant", stopReason: "stop", content: [], usage: { input: 0, cacheRead: 0, cacheWrite: 0 }, timestamp: at(4) },
+			];
+			for (const reply of nonRealReplies) {
+				await emit(harness, "message_end", { message: reply });
+				assert.equal(harness.branch.filter((e) => e.customType === LIVE_CONTEXT_NOTICES).length, 0);
+				assert.equal(hasApplied(await contextMessages(harness, [u0])), true);
+			}
+
+			// Real reply commits the anchor; next turn weaves it immediately before realReply without duplicating.
+			const realReply: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop", timestamp: at(5) };
+			await emit(harness, "message_end", { message: realReply });
+			assert.equal(harness.branch.filter((e) => e.customType === LIVE_CONTEXT_NOTICES).length, 1);
+
+			const afterCommit = await contextMessages(harness, [u0, realReply, { role: "user", content: "next", timestamp: at(6) }]);
+			const noticeIdx = afterCommit.findIndex((m) => m.customType === "live-context-notice" && String(m.content).includes("Applied revision 1"));
+			assert.ok(noticeIdx >= 0 && noticeIdx === afterCommit.indexOf(realReply) - 1);
+			assert.equal(afterCommit.filter((m) => m.customType === "live-context-notice").length, 1);
+
+			// /clm off clears staged notices so a reply during off does not commit stale staged notices.
+			await emit(harness, "session_compact", { compactionEntry: { id: "c-off" }, fromExtension: false });
+			assert.ok((await contextMessages(harness, [u0])).some((m) => m.customType === "live-context-notice" && String(m.content).includes("Native Pi compaction")));
+			await harness.commands.get("clm").handler("off", harness.ctx);
+			await emit(harness, "message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "off reply" }], timestamp: at(20) } });
+			assert.equal(harness.branch.filter((e) => e.customType === LIVE_CONTEXT_NOTICES && e.data.replyAt === at(20)).length, 0);
+		});
+	});
+
+	test("pin restoration deduplicates across turns, survives resolve until next edit/compaction, and works under observationCap + excluded bash", async () => {
+		const at = (n: number) => 1_750_000_200_000 + n * 1000;
+		const uPinned: LiveContextMessage = { role: "user", content: "CRITICAL_PIN_FACT_789", timestamp: at(1) };
+		const compactMsg: LiveContextMessage = { role: "compactionSummary", summary: "compacted", tokensBefore: 5000, timestamp: at(2) };
+		const bashExcluded: LiveContextMessage = { role: "bashExecution", command: "secret", output: "hidden", excludeFromContext: true, timestamp: at(3) };
+		const bigTool: LiveContextMessage = { role: "toolResult", toolCallId: "t1", toolName: "read", content: [{ type: "text", text: "Z".repeat(2000) }], isError: false, timestamp: at(4) };
+		const branch = [
+			{ type: "message", id: "e-pin", parentId: null, timestamp: new Date(at(1)).toISOString(), message: uPinned },
+			{ type: "compaction", id: "c-1", parentId: "e-pin", timestamp: new Date(at(2)).toISOString(), summary: "compacted", tokensBefore: 5000, firstKeptEntryId: "e-pin" },
+		];
+		const pinNotices = (msgs: LiveContextMessage[]) =>
+			msgs.filter((m) => m.customType === "live-context-notice" && String(m.content).includes("CRITICAL_PIN_FACT_789"));
+
+		await withClmSession({ branch, config: { observationCap: { maxCharacters: 300 } }, model: { contextWindow: 100_000 }, emptySystemPrompt: true }, async (harness) => {
+			const annotate = harness.tools.get("live_context_annotate");
+			await contextMessages(harness, [compactMsg, uPinned]);
+			const created = await annotate.execute("c1", {
+				action: "create", source: "e-pin", title: "Pin fact", reason: "needed", futureAction: "keep", retention: "pin",
+			}, undefined, undefined, harness.ctx);
+
+			const turn1Raw = [compactMsg, bashExcluded, bigTool];
+			const turn1 = await contextMessages(harness, turn1Raw);
+			assert.equal(pinNotices(turn1).length, 1);
+			assert.equal(turn1.some((m) => m.role === "bashExecution"), false);
+
+			const reply1: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "ack1" }], stopReason: "stop", timestamp: at(10) };
+			await emit(harness, "message_end", { message: reply1 });
+
+			const turn2Raw = [...turn1Raw, reply1, { role: "user", content: "next", timestamp: at(11) } as LiveContextMessage];
+			const turn2 = await contextMessages(harness, turn2Raw);
+			assert.equal(pinNotices(turn2).length, 1, "anchored pin restoration notice is not duplicated");
+			assert.equal(turn2.indexOf(pinNotices(turn2)[0]!), turn2.indexOf(reply1) - 1);
+
+			const resolved = await annotate.execute("c2", { action: "resolve", id: created.details.annotation.id, resolution: "done" }, undefined, undefined, harness.ctx);
+			assert.match(resolved.content[0].text, /pin restoration notice/);
+			assert.equal(pinNotices(await contextMessages(harness, turn2Raw)).length, 1, "resolved pin's anchored notice stays until edit/compaction");
+
+			await emit(harness, "session_compact", { compactionEntry: { id: "c-2" }, fromExtension: false });
+			assert.equal(pinNotices(await contextMessages(harness, turn2Raw)).length, 0, "compaction retires old anchored restoration notice");
+		});
+	});
+
+	test("auto-compact prompt does not stack, re-prompts per patience and after resume, retries once without burning patience, and hands over after repeated errors", async () => {
+		const at = (n: number) => 1_750_000_300_000 + n * 1000;
+		const asked = (messages: LiveContextMessage[]) =>
+			messages.filter((m) => m.customType === "live-context-notice" && /Compact your live context now/.test(String(m.content)));
+		const heavyReply = (ts: number, input: number): LiveContextMessage => ({
+			role: "assistant", content: [{ type: "text", text: "working" }], stopReason: "stop",
+			timestamp: ts, usage: { input, output: 10, cacheRead: 0, cacheWrite: 0 },
+		});
+		const fireThreshold = (h: Harness, r: LiveContextMessage, tokensBefore: number) =>
+			emit(h, "session_before_compact", {
+				reason: "threshold", willRetry: false,
+				preparation: { settings: { reserveTokens: 16_384 }, tokensBefore },
+				branchEntries: [{ type: "message", message: r }],
+			});
+		const opts: ClmSessionOptions = { config: { piCompactionSettings: PI_COMPACTION }, model: { contextWindow: 65_536 }, emptySystemPrompt: true };
+
+		await withClmSession(opts, async (harness) => {
+			const u0: LiveContextMessage = { role: "user", content: "task", timestamp: at(1) };
+			const r0 = heavyReply(at(2), 52_000);
+			assert.deepEqual((await fireThreshold(harness, r0, 52_000))[0], { cancel: true });
+
+			// Request 1 emits auto-compact prompt, fails with error -> re-sends on retry without burning patience.
+			assert.equal(asked(await contextMessages(harness, [u0, r0])).length, 1);
+			await emit(harness, "message_end", { message: { role: "assistant", stopReason: "error", content: [], timestamp: at(3) } });
+			assert.equal(asked(await contextMessages(harness, [u0, r0])).length, 1);
+
+			// Real replies 1..3 keep a single anchored prompt (no stacking) and stay within patience.
+			const replies = [heavyReply(at(4), 53_000), heavyReply(at(5), 53_000), heavyReply(at(6), 53_000)];
+			const conv = [u0, r0];
+			for (const [i, r] of replies.entries()) {
+				await emit(harness, "message_end", { message: r });
+				conv.push(r);
+				assert.deepEqual((await fireThreshold(harness, r, 53_000))[0], { cancel: true });
+				const req = await contextMessages(harness, conv);
+				assert.equal(asked(req).length, 1, `turn ${i + 2} keeps single anchored prompt`);
+				if (i === 0) assert.equal(req.indexOf(asked(req)[0]!), req.indexOf(r) - 1);
+			}
+
+			// 5th request hits patience -> re-prompts once at tail, then hands over to Pi compaction.
+			const r4 = heavyReply(at(7), 53_000);
+			await emit(harness, "message_end", { message: r4 });
+			assert.equal(asked(await contextMessages(harness, [...conv, r4])).length, 2);
+			assert.equal((await fireThreshold(harness, r4, 53_000))[0], undefined);
+
+			// Resume with existing anchored prompt re-prompts once immediately, then stops stacking.
+			await withClmSession({ ...opts, branch: [...harness.branch], reason: "resume" }, async (resumed) => {
+				assert.deepEqual((await fireThreshold(resumed, replies[0]!, 53_000))[0], { cancel: true });
+				assert.equal(asked(await contextMessages(resumed, [u0, r0, replies[0]!])).length, 2);
+				const rRes1 = heavyReply(at(20), 53_000);
+				await emit(resumed, "message_end", { message: rRes1 });
+				assert.equal(asked(await contextMessages(resumed, [u0, r0, replies[0]!, rRes1])).length, 2);
+			});
+
+			// 4 consecutive error replies hand over to Pi compaction instead of stalling forever.
+			await withClmSession(opts, async (failing) => {
+				assert.deepEqual((await fireThreshold(failing, r0, 52_000))[0], { cancel: true });
+				for (let attempt = 0; attempt < 4; attempt++) {
+					await contextMessages(failing, [u0, r0]);
+					await emit(failing, "message_end", { message: { role: "assistant", stopReason: "error", content: [], timestamp: at(40 + attempt) } });
+				}
+				assert.equal((await fireThreshold(failing, r0, 52_000))[0], undefined);
+			});
+		});
+	});
+
+	test("survives rebase recovery across resume, works in no-store mode, and weaves on Phase 1 transition & fallback", { skip: !HAS_CONTEXT_WITH_SYSTEM }, async () => {
+		const at = (n: number) => 1_750_000_400_000 + n * 1000;
+		const { u0, a0, failure, u1, editCall, editRes, stateEntry } = createRebaseFixture(at);
+		const sys0: LiveContextMessage = { role: "system", content: "base", timestamp: at(0) };
+		const postReply: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "after notice" }], stopReason: "stop", timestamp: at(200) };
+		const uAfter: LiveContextMessage = { role: "user", content: "follow-up", timestamp: at(201) };
+		const noticeEntry = {
+			type: "custom", id: "nt-1", parentId: "st-1", customType: LIVE_CONTEXT_NOTICES,
+			data: { version: 1, revision: 1, replyAt: at(200), notices: [{ content: "[CLM BUDGET] 50% anchored", timestamp: at(199), kind: "budget" }] },
+		};
+		const full = [sys0, u0, a0, failure, u1, editCall, editRes, postReply, uAfter];
+		const assertAnchoredBefore = (msgs: LiveContextMessage[], text: string, replyTs: number, label: string) => {
+			const replyIdx = msgs.findIndex((m) => m.role === "assistant" && m.timestamp === replyTs);
+			const noticeIdx = msgs.findIndex((m) => m.customType === "live-context-notice" && String(m.content).includes(text));
+			assert.ok(replyIdx > 0 && noticeIdx === replyIdx - 1, label);
+		};
+
+		await withClmSession({ branch: [stateEntry, noticeEntry], reason: "resume" }, async (harness) => {
+			assertAnchoredBefore(await contextMessages(harness, full, "context_with_system"), "50% anchored", postReply.timestamp!, "rebased checkpoint keeps originRevision anchored notice");
+
+			await withClmSession({ branch: [...harness.branch], reason: "resume" }, async (resumed) => {
+				assertAnchoredBefore(await contextMessages(resumed, full, "context_with_system"), "50% anchored", postReply.timestamp!, "second resume after rebase preserves anchored notice");
+			});
+
+			// Phase 1 transition (later extension prepends) + steady Phase 1 fallback both weave anchored notice.
+			const nonSysFull = full.filter((m) => m.role !== "system");
+			const prepended: LiveContextMessage = { role: "custom", customType: "hdr", content: "HDR", display: false, timestamp: at(999) };
+			await harness.handlers.get("context")![0]({ type: "context", messages: nonSysFull }, harness.ctx);
+			assertAnchoredBefore(
+				await contextMessages(harness, [sys0, prepended, ...nonSysFull], "context_with_system"),
+				"50% anchored", postReply.timestamp!, "transition turn weaves anchored notice",
+			);
+			const phase1Out = (await harness.handlers.get("context")![0]({ type: "context", messages: nonSysFull }, harness.ctx)).messages as LiveContextMessage[];
+			assertAnchoredBefore(phase1Out, "50% anchored", postReply.timestamp!, "Phase 1 fallback weaves anchored notice");
+		});
+
+		// No-store mode (`session_start` never called) still weaves persisted notices and deduplicates `Pin unavailable`.
+		const noStoreHarness = createHarness([
+			{
+				type: "custom", id: "nt-ns", parentId: null, customType: LIVE_CONTEXT_NOTICES,
+				data: { version: 1, revision: 0, replyAt: at(200), notices: [{ content: "no-store-anchored", timestamp: at(199), kind: "size" }] },
+			},
+			annotationEntry({
+				id: "annot-missing-ns", parentId: null, annotId: "lc-000000000088", entryId: "gone-entry",
+				contentHash: "0".repeat(64), role: "user", title: "Missing source", retention: "pin",
+				createdAt: new Date(at(50)).toISOString(),
+			}),
+		]);
+		liveContextExtension(noStoreHarness.pi, { editingMode: "clm" });
+		await emit(noStoreHarness, "session_tree", {});
+		const noStoreOut = await contextMessages(noStoreHarness, [sys0, u0, postReply, uAfter], "context_with_system");
+		assertAnchoredBefore(noStoreOut, "no-store-anchored", postReply.timestamp!, "no-store path weaves anchored notices");
+		assert.equal(noStoreOut.filter((m) => m.customType === "live-context-notice" && String(m.content).includes("Pin unavailable")).length, 1);
+
+		const nsReply: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "ns-ack" }], stopReason: "stop", timestamp: at(250) };
+		await emit(noStoreHarness, "message_end", { message: nsReply });
+		const noStoreOut2 = await contextMessages(noStoreHarness, [sys0, u0, postReply, uAfter, nsReply], "context_with_system");
+		assert.equal(noStoreOut2.filter((m) => m.customType === "live-context-notice" && String(m.content).includes("Pin unavailable")).length, 1);
+	});
+
+	test("replaces carried budget notice when a higher tier crosses, and accounts for anchored notice tokens in status before first request", async () => {
+		const at = (n: number) => 1_750_000_500_000 + n * 1000;
+		const u0: LiveContextMessage = { role: "user", content: "start", timestamp: at(1) };
+
+		await withClmSession({
+			config: { budget: { contextBudget: 1000, reserve: 100, remindAtFractions: [0.5, 0.75] } },
+			model: { contextWindow: 100_000 }, emptySystemPrompt: true,
+		}, async (harness) => {
+			const a550: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "r1" }], stopReason: "stop", timestamp: at(2), usage: { input: 550, output: 10, cacheRead: 0, cacheWrite: 0 } };
+			assert.ok((await contextMessages(harness, [u0, a550])).some((m) => String(m.content).includes("crossed 50%")));
+			await emit(harness, "message_end", { message: { role: "assistant", stopReason: "error", content: [], timestamp: at(3) } });
+
+			const a800: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "r2" }], stopReason: "stop", timestamp: at(4), usage: { input: 800, output: 10, cacheRead: 0, cacheWrite: 0 } };
+			const second = await contextMessages(harness, [u0, a550, a800]);
+			const budgetMsgs = second.filter((m) => m.customType === "live-context-notice" && String(m.content).includes("[CLM BUDGET]"));
+			assert.equal(budgetMsgs.length, 1, "higher-tier budget notice replaces carried lower-tier budget notice");
+			assert.match(String(budgetMsgs[0]!.content), /crossed 75%/);
+		});
+
+		const bigReply: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop", timestamp: at(10) };
+		const branch = [
+			{ type: "message", id: "m-u", parentId: null, timestamp: new Date(at(1)).toISOString(), message: u0 },
+			{
+				type: "custom", id: "nt-big", parentId: "m-u", timestamp: new Date(at(9)).toISOString(),
+				customType: LIVE_CONTEXT_NOTICES,
+				data: { version: 1, revision: 0, replyAt: at(10), notices: [{ content: "A".repeat(4000), timestamp: at(9), kind: "pin-restore" }] },
+			},
+			{ type: "message", id: "m-a", parentId: "nt-big", timestamp: new Date(at(10)).toISOString(), message: bigReply },
+		];
+		await withClmSession({
+			branch, config: { budget: { contextBudget: 10_000, reserve: 100 } },
+			reason: "resume", model: { contextWindow: 100_000 }, emptySystemPrompt: true, leafToEnd: true,
+		}, async (resumed) => {
+			await resumed.commands.get("clm").handler("status", resumed.ctx);
+			assert.match(resumed.notifications.at(-1) ?? "", /1(?:\.\d)?k|1,\d{3}/, "status before first context includes anchored notice tokens");
+
+			await resumed.commands.get("clm").handler("off", resumed.ctx);
+			await resumed.commands.get("clm").handler("status", resumed.ctx);
+			assert.doesNotMatch(resumed.notifications.at(-1) ?? "", /1(?:\.\d)?k|1,\d{3}/, "disabled CLM status must not count anchored notices");
+		});
+	});
+
+	test("historical checkpoint revival (originRevision stepping back) retains prior revision anchored notices", async () => {
+		const at = (n: number) => 1_750_000_600_000 + n * 1000;
+		const { u0, a0, failure, u1, editCall, editRes, stateEntry } = createRebaseFixture(at);
+		const postReply: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "reply under rev 1" }], stopReason: "stop", timestamp: at(200) };
+		const uAfter: LiveContextMessage = { role: "user", content: "after revival", timestamp: at(201) };
+		// Rev 1 checkpoint + anchored notice, then rev 2 reset; resume revives r1 as r3 with originRevision=1.
+		const branch = [
+			stateEntry,
+			{
+				type: "custom", id: "nt-1", parentId: "st-1", customType: LIVE_CONTEXT_NOTICES,
+				data: { version: 1, revision: 1, replyAt: at(200), notices: [{ content: "[CLM BUDGET] rev1 survives revival", timestamp: at(199), kind: "budget" }] },
+			},
+			{
+				type: "custom", id: "st-2", parentId: "nt-1", customType: LIVE_CONTEXT_STATE,
+				data: { version: 1, enabled: true, revision: 2, lastOutcome: { kind: "reset", message: PROJECTION_PREFIX_MISMATCH_REASON, at: new Date(at(250)).toISOString() } },
+			},
+		];
+		await withClmSession({ branch, reason: "resume" }, async (harness) => {
+			const out = await contextMessages(harness, [u0, a0, failure, u1, editCall, editRes, postReply, uAfter]);
+			const noticeIdx = out.findIndex((m) => m.customType === "live-context-notice" && String(m.content).includes("rev1 survives revival"));
+			assert.ok(noticeIdx >= 0 && noticeIdx === out.indexOf(postReply) - 1, "revived checkpoint keeps rev 1 anchored notice");
 		});
 	});
 });

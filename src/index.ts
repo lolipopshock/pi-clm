@@ -62,14 +62,6 @@ import {
 	type BudgetReading,
 } from "./budget.ts";
 import { hasWarmOutputCap, promptFingerprint, StatsRecorder, STATS_ENTRY, type ResponseUsage } from "./stats.ts";
-import {
-	alignNonTailRewriteTransition,
-	supportsCacheWarming,
-	supportsContextWithSystem,
-	weaveNoStoreWithSystem,
-	weaveWithSystemMessages,
-	type SystemMessageMerger,
-} from "./system-context.ts";
 import { classifyMirrorToolCall } from "./mirror-guard.ts";
 import { capObservations, resolveObservationCap, type ObservationCapPolicy } from "./observation.ts";
 import { isExcludedBashMessage, PressureTracker, selectContextVisibleMessages } from "./policy.ts";
@@ -118,6 +110,25 @@ import {
 	settingDescriptor,
 } from "./settings.ts";
 import { loadSteeringDocument, steeringPromptSection, type SteeringDocument } from "./steering.ts";
+import {
+	collectActiveAnchoredNotices,
+	isRealAssistantReply,
+	LIVE_CONTEXT_NOTICES,
+	reconstructAnchoredNotices,
+	toNoticeMessage,
+	weaveAnchoredNotices,
+	type AnchoredNoticeItem,
+	type AnchoredNoticeKind,
+	type AnchoredNoticeRecord,
+} from "./notice-anchors.ts";
+import {
+	alignNonTailRewriteTransition,
+	supportsCacheWarming,
+	supportsContextWithSystem,
+	weaveNoStoreWithSystem,
+	weaveWithSystemMessages,
+	type SystemMessageMerger,
+} from "./system-context.ts";
 import type { LiveContextMessage, TurnBaseline } from "./types.ts";
 import {
 	buildLiveContextViewModel,
@@ -129,7 +140,6 @@ import {
 } from "./viewer.ts";
 
 const STATUS_KEY = "live-context";
-const NOTICE_TYPE = "live-context-notice";
 const CONTINUITY_MESSAGE_TYPE = "live-context-continuity";
 /** Session entry recording each automatic /clm-compact, each fallback to Pi's compaction and each failed Pi compaction (#39). */
 export const LIVE_CONTEXT_COMPACTION = "live-context-compaction";
@@ -303,10 +313,26 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	/** The reset revision whose revival already failed; the checked prefix cannot change until the state does. */
 	let revivalFailedAt: number | undefined;
 	/**
-	 * An automatic /clm-compact sent at Pi's threshold (#39): the revision it was sent at and
-	 * the requests since. Cleared once a reply reports a size under the threshold.
+	 * An automatic /clm-compact sent at Pi's threshold (#39): the revision it was sent at,
+	 * the requests since, and consecutive error/abort failures (so repeated errors still hand
+	 * over to Pi's compaction instead of stalling indefinitely).
 	 */
-	let autoCompact: { revision: number; requests: number; threshold: number } | undefined;
+	let autoCompact: { revision: number; requests: number; failures: number; threshold: number; lastPromptRequest?: number } | undefined;
+	/** Notices emitted on the current in-flight request, awaiting `message_end` to anchor or retry. */
+	let stagedNotices:
+		| {
+			revision: number;
+			epoch: number;
+			notices: AnchoredNoticeItem[];
+			oneShots: AnchoredNoticeItem[];
+			countedAutoCompact: boolean;
+			autoCompactSentRequest?: number;
+		}
+		| undefined;
+	/** One-shot notices returned by an aborted/failed/probe reply, re-sent on the next same-revision request. */
+	let carriedNotices: { revision: number; notices: AnchoredNoticeItem[] } | undefined;
+	/** Branch-local notices anchored before the assistant reply (`replyAt`) that followed them. */
+	let anchoredNotices = new Map<number, AnchoredNoticeRecord>();
 	/** Pi's compaction threshold (window − its reserveTokens), learned from its last threshold event. */
 	let compactionThreshold: number | undefined;
 	/** The revision the most recent request carried, so its reported size can be attributed. */
@@ -316,23 +342,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	const pressure = new PressureTracker();
 	const continuitySize = new ContinuitySizeTracker();
 	const recorder = options.stats === true ? new StatsRecorder() : undefined;
-	/** Fingerprint of the most recent non-warming request's prompt, used to tag CacheWarmer replays. */
-	let lastRealPromptKey: string | undefined;
-	const warmCandidatePromptKeys = new Set<string>();
-	/**
-	 * Pre-extension conversation snapshots captured by pi-clm's read-only `context` observer on
-	 * Pi >= 0.87.0, keyed by per-emit `ctx` so concurrent `emitContext()` calls stay isolated.
-	 */
-	const preContextSnapshots = new WeakMap<
-		object,
-		{ messages: LiveContextMessage[]; canonicals: string[] }
-	>();
-	/**
-	 * Latches to true if a later legacy `context` extension rewrites, trims, prepends, or inserts
-	 * non-tail messages; subsequent turns transform directly in Phase 1 (`context`) so pi-clm's
-	 * load-order guarantee holds.
-	 */
-	let fallbackToLegacyContextPhase = false;
 	let budgetPolicy = resolveBudgetPolicy(options.budget);
 	let observationCap = resolveObservationCap(options.observationCap);
 	const calibrator = new EstimateCalibrator({ initial: options.estimateFactor });
@@ -340,6 +349,10 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	let sizeTrailer = editingMode === "clm" && options.sizeTrailer === true;
 	let toolCallsThisTurn = 0;
 	let maxTokensLifts = 0;
+	let lastRealPromptKey: string | undefined;
+	const warmCandidatePromptKeys = new Set<string>();
+	const preContextSnapshots = new WeakMap<object, { messages: LiveContextMessage[]; canonicals: string[] }>();
+	let fallbackToLegacyContextPhase = false;
 	let nativeCompaction = options.nativeCompaction ?? "auto";
 	let steering: SteeringDocument | undefined;
 	let steeringError: string | undefined;
@@ -566,7 +579,10 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		if (!projected) return undefined;
 		let effective = selectContextVisibleMessages(projected.messages);
 		if (editingMode === "clm") effective = capObservations(effective, observationCap);
-		return estimateRequestTokens(ctx, withManagedContinuity(effective, continuityMessage(ctx, effective)));
+		const anchoredTexts = state.enabled
+			? collectActiveAnchoredNotices(effective, anchoredNotices, activeNoticeMinRevision()).map((item) => item.content)
+			: [];
+		return estimateRequestTokens(ctx, withManagedContinuity(effective, continuityMessage(ctx, effective)), anchoredTexts);
 	}
 
 	/** Calibrated sizes for status text: the next request, and raw vs sent messages. */
@@ -587,13 +603,16 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		// Before the first request of this runtime (e.g. after resume), sizes come from the
 		// session: the provider's count of the last request, and a rebuilt snapshot.
 		const snapshot = measured ? currentContextView! : contextSnapshot(ctx);
+		const snapshotAnchoredTexts = state.enabled
+			? collectActiveAnchoredNotices(snapshot.effectiveMessages, anchoredNotices, activeNoticeMinRevision()).map((item) => item.content)
+			: [];
 		const sessionObserved = reading || replaced ? undefined : lastProviderReportedTokens(snapshot.rawMessages ?? []);
 		const sessionObservedStale = sessionObserved !== undefined && state.checkpoint !== undefined &&
 			sessionObserved.index < state.checkpoint.sourceMessageCount;
 		return {
 			// Without a reading for the current budget (e.g. just after a settings change), estimate
 			// the next request from the context snapshot the same way the reading does.
-			next: reading?.estimated ?? (measured || replaced ? estimateRequestTokens(ctx, snapshot.effectiveMessages) : undefined),
+			next: reading?.estimated ?? (measured || replaced ? estimateRequestTokens(ctx, snapshot.effectiveMessages, snapshotAnchoredTexts) : undefined),
 			observed: reading ? (reading.observedStale ? undefined : reading.observed) : sessionObservedStale ? undefined : sessionObserved?.tokens,
 			budget: resolved?.budget,
 			budgetSource: resolved?.source,
@@ -738,6 +757,8 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		} else {
 			persistOutcome({ ...state, enabled: false, event: { kind: "disabled", at: new Date().toISOString() } });
 			lifecycleEpoch++;
+			stagedNotices = undefined;
+			carriedNotices = undefined;
 			turnBaseline = undefined;
 			currentContextView = undefined;
 		}
@@ -822,12 +843,13 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			)
 			.sort((left, right) => left.revision - right.revision);
 		annotations = reconstructLiveContextAnnotations(branch);
+		anchoredNotices = reconstructAnchoredNotices(branch);
+		stagedNotices = undefined;
+		carriedNotices = undefined;
 		restoreSettings(branch);
 		turnBaseline = undefined;
 		currentContextView = undefined;
 		observedUsage = undefined;
-		lastRealPromptKey = undefined;
-		warmCandidatePromptKeys.clear();
 		awaitObservationForRevision = undefined;
 		invalidationStreak = 0;
 		compositionWarned = false;
@@ -838,6 +860,8 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		budgetTracker.reset();
 		lastBudgetReading = undefined;
 		projectionReplaced = false;
+		lastRealPromptKey = undefined;
+		warmCandidatePromptKeys.clear();
 		calibrator.reset();
 		recorder?.restore(branch);
 		updateStatus(ctx);
@@ -899,7 +923,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		// If even this request cannot carry the prompt, nothing pre-send is left to pi-clm: Pi's
 		// own handling (its threshold event or its overflow recovery) takes it from here.
 		if (!prompt || size + estimateTextTokens(prompt) + AUTO_COMPACT_HEADROOM > window) return;
-		autoCompact = { revision: state.revision, requests: 0, threshold };
+		autoCompact = { revision: state.revision, requests: 0, failures: 0, threshold };
 		recordCompaction(ctx, "clm-compact", size, source, threshold);
 		ctx.ui.notify(`pi-clm: the context is near the window (~${formatTokens(size)} of ${formatTokens(window)}); asking the model to compact it.`, "info");
 	}
@@ -1150,16 +1174,32 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		return undefined;
 	}
 
+	function activeNoticeMinRevision(): number {
+		return state.checkpoint?.originRevision ?? state.revision;
+	}
+
+	function takeCarriedNotices(): AnchoredNoticeItem[] {
+		if (!carriedNotices) return [];
+		const items = carriedNotices.revision === state.revision ? carriedNotices.notices : [];
+		carriedNotices = undefined;
+		return items;
+	}
+
+	function makeNoticeItem(content: string, kind: AnchoredNoticeKind, timestamp: number): AnchoredNoticeItem {
+		return { content, timestamp, kind };
+	}
+
 	/**
 	 * If any currently active pin (whether created before or after the frozen boundary) lacks
 	 * its verbatim source in `effectiveMessages`, is not already embedded in the frozen leading
 	 * continuity header, and is not already carried by an inline `live_context_annotate` tool
-	 * result, append its exact text as a trailing restoration notice without mutating the frozen
-	 * leading header.
+	 * result or an already-anchored restoration notice, append its exact text as a trailing
+	 * restoration notice without mutating the frozen leading header.
 	 */
 	function missingActivePinNotice(
 		ctx: ExtensionContext,
 		effectiveMessages: readonly LiveContextMessage[],
+		activeAnchored: readonly AnchoredNoticeItem[] = [],
 	): string | undefined {
 		if (editingMode !== "clm") return undefined;
 		const activePins = activeContinuityAnnotations(annotations).filter((annotation) => annotation.retention === "pin");
@@ -1172,15 +1212,23 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			? new Set(boundary.boundaryMessages.map(sourceContentHash))
 			: new Set<string>();
 		const currentHashes = new Set(effectiveMessages.map(sourceContentHash));
+		const anchoredTexts = activeAnchored.map((item) => item.content);
 		const entries = ctx.sessionManager.getEntries() as ContinuitySessionEntryLike[];
 		const sections: string[] = [];
 		for (const annotation of activePins) {
+			// Skip if the pinned source is still present in effectiveMessages.
 			if (currentHashes.has(annotation.source.contentHash)) continue;
 			const entry = findEntryById(entries, annotation.source.entryId);
 			try {
 				const source = validateAnnotationSource(annotation, entry);
 				const renderedSource = renderMessage(source);
+				// Skip if a kept live_context_annotate tool result still carries the exact verbatim block.
 				if (hasInlinePinnedSource(effectiveMessages, renderedSource)) continue;
+				// Skip if an anchored restoration notice woven into this request already carries the exact block.
+				const anchoredVerbatimBlock = `  <live-context-pinned-source>\n${renderedSource}\n  </live-context-pinned-source>`;
+				if (anchoredTexts.some((text) => text.includes(anchoredVerbatimBlock))) continue;
+				// Skip if the frozen leading continuity header already embedded this pin's verbatim source
+				// (formatContinuityMessage omits the block when the source or inline block was visible at the boundary).
 				const embeddedInFrozenHeader =
 					boundary !== undefined &&
 					boundaryActiveIds.has(annotation.id) &&
@@ -1195,7 +1243,9 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 					"  </live-context-pinned-source>",
 				);
 			} catch (error) {
-				sections.push(`- [${annotation.id}] Pin unavailable: ${error instanceof Error ? error.message : String(error)}`);
+				const unavailableLine = `- [${annotation.id}] Pin unavailable: ${error instanceof Error ? error.message : String(error)}`;
+				if (anchoredTexts.some((text) => text.includes(unavailableLine))) continue;
+				sections.push(unavailableLine);
 			}
 		}
 		if (sections.length === 0) return undefined;
@@ -1258,7 +1308,9 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		name: "live_context_annotate",
 		label: "Live Context Annotate",
 		description:
-			"Create, resolve, or list branch-local continuity annotations. Create uses a current mirror block ID or active Pi entry ID. pin keeps a bounded exact textual source visible; continuity keeps a durable reason/next-action pointer; archive is recall-only.",
+			editingMode === "clm"
+				? "Create, resolve, or list branch-local continuity annotations. Create uses a current mirror block ID or active Pi entry ID. pin keeps a bounded exact textual source visible (delivered inline if already off-context); continuity keeps a durable reason/next-action pointer; archive is recall-only. In CLM mode, the leading continuity header updates at the next context edit or compaction to keep prompt caches stable."
+				: "Create, resolve, or list branch-local continuity annotations. Create uses a current mirror block ID or active Pi entry ID. pin keeps a bounded exact textual source visible; continuity keeps a durable reason/next-action pointer; archive is recall-only.",
 		promptSnippet: "Create, resolve, or list durable annotations for exact context sources",
 		promptGuidelines: [
 			"Use live_context_annotate before compacting an exact source that future work must preserve; choose pin only when its exact text must remain visible, continuity for a visible obligation and recall pointer, or archive for recall-only provenance.",
@@ -1289,7 +1341,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				const resolved = resolveAnnotation(existing, params.resolution?.replace(/\s+/g, " ").trim());
 				replaceAnnotation(resolved);
 				const resolveText = editingMode === "clm"
-					? `Resolved ${resolved.id}: ${resolved.title}. Treat this resolution as authoritative; any earlier frozen continuity header will drop it at the next context edit or compaction.`
+					? `Resolved ${resolved.id}: ${resolved.title}. Treat this resolution as authoritative; any earlier frozen continuity header or pin restoration notice will drop it at the next context edit or compaction.`
 					: `Resolved ${resolved.id}: ${resolved.title}`;
 				return {
 					content: [{ type: "text", text: resolveText }],
@@ -1509,22 +1561,27 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		const rawSession = sessionRawMessages(ctx);
 		const sessionProjection = projectedSessionMessages(ctx, rawSession);
 		const visibleRaw = selectContextVisibleMessages(rawSession);
-		const effective = selectContextVisibleMessages(sessionProjection ? sessionProjection.messages : rawSession);
+		let effective = selectContextVisibleMessages(sessionProjection ? sessionProjection.messages : rawSession);
+		if (editingMode === "clm") effective = capObservations(effective, observationCap);
 		const suffix = sessionProjection
 			? selectContextVisibleMessages(sessionProjection.suffix)
 			: [];
 		const rawTokens = estimateLiveContextTokens(visibleRaw);
 		const managedContinuity = continuityMessage(ctx, effective);
 		const modelEffective = withManagedContinuity(effective, managedContinuity);
+		const snapshotAnchoredTokens = state.enabled
+			? collectActiveAnchoredNotices(effective, anchoredNotices, activeNoticeMinRevision())
+				.reduce((total, item) => total + estimateTextTokens(item.content), 0)
+			: 0;
 		return {
 			rawMessageCount: rawSession.length,
 			rawMessages: [...rawSession],
 			effectiveMessages: [...modelEffective],
 			suffixMessageCount: suffix.length,
 			rawTokens,
-			effectiveTokens: sameMessageSequence(visibleRaw, modelEffective)
-				? rawTokens
-				: estimateLiveContextTokens(modelEffective),
+			effectiveTokens:
+				(sameMessageSequence(visibleRaw, modelEffective) ? rawTokens : estimateLiveContextTokens(modelEffective)) +
+				snapshotAnchoredTokens,
 			capturedAt: new Date().toISOString(),
 		};
 	}
@@ -1670,6 +1727,8 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			case "off":
 				persistOutcome({ ...state, enabled: false, event: { kind: "disabled", at: new Date().toISOString() } });
 				lifecycleEpoch++;
+				stagedNotices = undefined;
+				carriedNotices = undefined;
 				turnBaseline = undefined;
 				currentContextView = undefined;
 				updateStatus(ctx);
@@ -1678,6 +1737,8 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			case "reset":
 				persist(resetProjectionState(state, "Projection reset by user."));
 				lifecycleEpoch++;
+				stagedNotices = undefined;
+				carriedNotices = undefined;
 				turnBaseline = undefined;
 				currentContextView = undefined;
 				lastBudgetReading = undefined;
@@ -1802,6 +1863,11 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				} else if (prefixMatches) {
 					rawMessages = allNonSystem;
 				} else {
+					// A later legacy `context` extension trimmed, mutated in place, redacted,
+					// prepended, or inserted non-tail messages (Pi already collapsed system deltas
+					// in `restoreSystemMessages()`). Switch to Phase 1 (`context`) for subsequent
+					// turns, and align the transition turn's output so redactions/trims are never
+					// bypassed while active projections still apply safely.
 					fallbackToLegacyContextPhase = true;
 					nonTailRewriteTransition = { observedCanonicals, allNonSystem };
 					rawMessages = observedMessages;
@@ -1812,34 +1878,53 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		} else {
 			rawMessages = fullMessages;
 		}
+		stagedNotices = undefined;
 		if (!state.enabled) {
+			carriedNotices = undefined;
 			turnBaseline = undefined;
 			continuitySize.observe(0);
 			return;
 		}
 		if (!store) {
 			turnBaseline = undefined;
+			const minRevision = activeNoticeMinRevision();
+			const activeAnchored = collectActiveAnchoredNotices(rawMessages, anchoredNotices, minRevision);
+			const carried = takeCarriedNotices();
 			const managedContinuity = continuityMessage(ctx, rawMessages);
 			const sizeNotice = continuitySizeNotice(managedContinuity);
-			const pinRestoreNotice = missingActivePinNotice(ctx, rawMessages);
-			const noticeMessages: LiveContextMessage[] = [sizeNotice, pinRestoreNotice]
-				.filter((notice): notice is string => Boolean(notice))
-				.map((content) => ({
-					role: "custom",
-					customType: NOTICE_TYPE,
-					content,
-					display: false,
-					timestamp: Date.now(),
-				}));
-			if (withSystem) {
-				const woven = weaveNoStoreWithSystem(baseFullMessages, managedContinuity, editingMode, noticeMessages);
-				if (!woven) return undefined;
-				return {
-					messages: asAgentMessages(laterExtensionTail.length > 0 ? [...woven, ...laterExtensionTail] : woven),
+			const pinRestoreNotice = missingActivePinNotice(ctx, rawMessages, activeAnchored);
+			const now = Date.now();
+			const oneShots: AnchoredNoticeItem[] = sizeNotice
+				? carried.filter((item) => item.kind !== "size")
+				: [...carried];
+			if (sizeNotice && !oneShots.some((item) => item.content === sizeNotice)) {
+				oneShots.push(makeNoticeItem(sizeNotice, "size", now));
+			}
+			const newNoticeItems: AnchoredNoticeItem[] = [...oneShots];
+			if (pinRestoreNotice) newNoticeItems.push(makeNoticeItem(pinRestoreNotice, "pin-restore", now));
+			const noticeMessages = newNoticeItems.map(toNoticeMessage);
+			if (newNoticeItems.length > 0) {
+				stagedNotices = {
+					revision: state.revision,
+					epoch: lifecycleEpoch,
+					notices: newNoticeItems,
+					oneShots,
+					countedAutoCompact: false,
 				};
 			}
-			const output = [...withManagedContinuity(rawMessages, managedContinuity), ...noticeMessages];
-			return output.length === rawMessages.length ? undefined : { messages: asAgentMessages(output) };
+			if (withSystem) {
+				const woven = weaveNoStoreWithSystem(baseFullMessages, managedContinuity, editingMode, noticeMessages);
+				const anchored = weaveAnchoredNotices(woven ?? baseFullMessages, anchoredNotices, minRevision);
+				if (!woven && !anchored.changed) return undefined;
+				return {
+					messages: asAgentMessages(laterExtensionTail.length > 0 ? [...anchored.messages, ...laterExtensionTail] : anchored.messages),
+				};
+			}
+			const baseOutput = [...withManagedContinuity(rawMessages, managedContinuity), ...noticeMessages];
+			const anchored = weaveAnchoredNotices(baseOutput, anchoredNotices, minRevision);
+			return !anchored.changed && baseOutput.length === rawMessages.length
+				? undefined
+				: { messages: asAgentMessages(anchored.messages) };
 		}
 
 		let effectiveMessages = rawMessages;
@@ -1916,15 +2001,22 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			: estimateLiveContextTokens(effectiveMessages);
 		const managedContinuity = continuityMessage(ctx, effectiveMessages);
 		const modelEffectiveMessages = withManagedContinuity(effectiveMessages, managedContinuity);
+		const minRevision = activeNoticeMinRevision();
+		const activeAnchored = collectActiveAnchoredNotices(
+			hasProjection ? tailVisible : effectiveMessages,
+			anchoredNotices,
+			minRevision,
+		);
+		const activeAnchoredTexts = activeAnchored.map((item) => item.content);
+		const activeAnchoredTokens = activeAnchored.reduce((total, item) => total + estimateTextTokens(item.content), 0);
 		currentContextView = {
 			rawMessageCount: rawMessages.length,
 			rawMessages: [...rawMessages],
 			effectiveMessages: [...modelEffectiveMessages],
 			suffixMessageCount: visibleSuffixMessages.length,
 			rawTokens,
-			effectiveTokens: managedContinuity
-				? estimateLiveContextTokens(modelEffectiveMessages)
-				: projectionTokens,
+			effectiveTokens:
+				(managedContinuity ? estimateLiveContextTokens(modelEffectiveMessages) : projectionTokens) + activeAnchoredTokens,
 			capturedAt: new Date().toISOString(),
 		};
 		updateStatus(ctx);
@@ -1956,20 +2048,37 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			ctx.ui.notify(pendingNotice ?? message, "error");
 		}
 
+		const carried = takeCarriedNotices();
 		const outcomeNotice = pendingNotice;
 		const sizeNotice = continuitySizeNotice(managedContinuity);
-		const pinRestoreNotice = missingActivePinNotice(ctx, effectiveMessages);
-		const knownNotices = [outcomeNotice, sizeNotice, pinRestoreNotice].filter((n): n is string => Boolean(n));
-		const notices = [
-			outcomeNotice,
-			editingMode === "clm"
-				? budgetNotice(ctx, rawMessages, modelEffectiveMessages, knownNotices)
-				: pressureNotice(ctx),
-			sizeNotice,
-			pinRestoreNotice,
-		]
+		const pinRestoreNotice = missingActivePinNotice(ctx, effectiveMessages, activeAnchored);
+		// Exclude carried budget notices from `knownNoticeTexts` so a fresh higher-tier budget
+		// notice that replaces the carried one is not double-counted when checking tier thresholds.
+		const carriedNonBudgetTexts = carried.filter((item) => item.kind !== "budget").map((item) => item.content);
+		const knownNoticeTexts = [...activeAnchoredTexts, ...carriedNonBudgetTexts, outcomeNotice, sizeNotice, pinRestoreNotice]
 			.filter((notice): notice is string => Boolean(notice));
+		const budgetOrPressure = editingMode === "clm"
+			? budgetNotice(ctx, rawMessages, modelEffectiveMessages, knownNoticeTexts)
+			: pressureNotice(ctx);
 		pendingNotice = undefined;
+
+		const now = Date.now();
+		let oneShots: AnchoredNoticeItem[] = [...carried];
+		const pushOneShot = (content: string | undefined, kind: AnchoredNoticeKind): void => {
+			if (!content) return;
+			if (kind === "budget" || kind === "size") {
+				oneShots = oneShots.filter((item) => item.kind !== kind);
+			}
+			if (oneShots.some((item) => item.content === content)) return;
+			oneShots.push(makeNoticeItem(content, kind, now));
+		};
+		pushOneShot(outcomeNotice, "outcome");
+		pushOneShot(budgetOrPressure, "budget");
+		pushOneShot(sizeNotice, "size");
+
+		const newNoticeItems: AnchoredNoticeItem[] = [...oneShots];
+		if (pinRestoreNotice) newNoticeItems.push(makeNoticeItem(pinRestoreNotice, "pin-restore", now));
+
 		// Pi's threshold rule, applied here too (#39). Pi checks it before each model call, but in
 		// a run that is one long turn it skips silently when the newest tool batch alone exceeds
 		// its keepRecentTokens: it finds nothing to summarise and never fires
@@ -1977,35 +2086,57 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		if (editingMode === "clm" && nativeCompaction === "auto" && state.enabled && !autoCompact && piCompaction?.enabled) {
 			startAutoCompactFromPiRule(ctx, modelEffectiveMessages);
 		}
-		// Pending automatic compaction (#39): ask on every request until the model's edit is
-		// accepted, with the size of this request.
+		// Pending automatic compaction (#39): send on the first request (and re-prompt once per
+		// patience window if the model still has not edited), avoiding duplicate trailing prompts
+		// when an anchored auto-compact prompt is already visible in the active conversation.
+		let autoCompactSentRequest: number | undefined;
 		if (editingMode === "clm" && autoCompact && state.revision === autoCompact.revision) {
-			const prompt = autoCompactPrompt(ctx, estimateRequestTokens(ctx, modelEffectiveMessages, notices), autoCompact.threshold);
-			if (prompt) notices.push(prompt);
+			const hasAnchoredAutoCompact = activeAnchored.some((item) => item.kind === "auto-compact");
+			const shouldPrompt =
+				!hasAnchoredAutoCompact ||
+				autoCompact.lastPromptRequest === undefined ||
+				autoCompact.requests - autoCompact.lastPromptRequest >= AUTO_COMPACT_PATIENCE;
+			if (shouldPrompt) {
+				const allTexts = [...activeAnchoredTexts, ...newNoticeItems.map((item) => item.content)];
+				const prompt = autoCompactPrompt(ctx, estimateRequestTokens(ctx, modelEffectiveMessages, allTexts), autoCompact.threshold);
+				if (prompt) {
+					newNoticeItems.push(makeNoticeItem(prompt, "auto-compact", now));
+					autoCompactSentRequest = autoCompact.requests;
+				}
+			}
 		}
-		const noticeMessages: LiveContextMessage[] = notices.map((notice) => ({
-			role: "custom",
-			customType: NOTICE_TYPE,
-			content: notice,
-			display: false,
-			timestamp: Date.now(),
-		}));
+		const noticeMessages: LiveContextMessage[] = newNoticeItems.map(toNoticeMessage);
 		const nonSystemOutput = [...modelEffectiveMessages, ...noticeMessages];
 		if (editingMode === "clm") {
 			calibrator.record(
-				estimateTextTokens(ctx.getSystemPrompt?.() ?? "") + estimateLiveContextTokens(nonSystemOutput),
+				estimateTextTokens(ctx.getSystemPrompt?.() ?? "") +
+					estimateLiveContextTokens(nonSystemOutput) +
+					activeAnchoredTokens,
 				rawMessages.length,
 			);
 		}
+		let countedAutoCompact = false;
 		if (autoCompact) {
 			autoCompact.requests += 1;
+			countedAutoCompact = true;
 			// The reported size is the previous request's, so it counts only if that request
 			// already carried an edit accepted after the prompt: then the compaction did its job.
 			const reported = lastProviderReportedTokens(rawMessages);
 			if (compactionThreshold !== undefined && reported !== undefined && reported.tokens < compactionThreshold &&
 				lastRequestRevision !== undefined && lastRequestRevision > autoCompact.revision) {
 				autoCompact = undefined;
+				countedAutoCompact = false;
 			}
+		}
+		if (newNoticeItems.length > 0 || countedAutoCompact) {
+			stagedNotices = {
+				revision: state.revision,
+				epoch: lifecycleEpoch,
+				notices: newNoticeItems,
+				oneShots,
+				countedAutoCompact,
+				...(autoCompactSentRequest !== undefined ? { autoCompactSentRequest } : {}),
+			};
 		}
 		lastRequestRevision = state.revision;
 		if (withSystem) {
@@ -2023,8 +2154,9 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 					effectiveMessages,
 				});
 				const transitionBody = [...withManagedContinuity(transitionEffective, managedContinuity), ...noticeMessages];
+				const wovenTransition = weaveAnchoredNotices(transitionBody, anchoredNotices, minRevision).messages;
 				return {
-					messages: asAgentMessages(headSystem ? [headSystem, ...transitionBody] : transitionBody),
+					messages: asAgentMessages(headSystem ? [headSystem, ...wovenTransition] : wovenTransition),
 				};
 			}
 			const woven = weaveWithSystemMessages({
@@ -2038,17 +2170,27 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				notices: noticeMessages,
 				mergeSystemMessages: piGetCurrentSystemMessage!,
 			});
-			if (!woven) return undefined;
+			const anchored = weaveAnchoredNotices(woven ?? baseFullMessages, anchoredNotices, minRevision);
+			if (!woven && !anchored.changed) return undefined;
 			return {
-				messages: asAgentMessages(laterExtensionTail.length > 0 ? [...woven, ...laterExtensionTail] : woven),
+				messages: asAgentMessages(laterExtensionTail.length > 0 ? [...anchored.messages, ...laterExtensionTail] : anchored.messages),
 			};
 		}
+		const wovenLegacy = weaveAnchoredNotices(nonSystemOutput, anchoredNotices, minRevision).messages;
+		// When running in Phase 1 fallback ahead of a later mutating `context` extension, deep-clone
+		// the returned array so in-place mutations by that extension cannot corrupt `turnBaseline`
+		// or `state.checkpoint.projectedMessages`.
 		return {
-			messages: asAgentMessages(fallbackToLegacyContextPhase ? structuredClone(nonSystemOutput) : nonSystemOutput),
+			messages: asAgentMessages(fallbackToLegacyContextPhase ? structuredClone(wovenLegacy) : wovenLegacy),
 		};
 	}
 
 	if (useContextWithSystem) {
+		// Read-only observer at pi-clm's load-order position in `context`: returns undefined so
+		// Pi never collapses mid-conversation system deltas, while deep-cloning + digesting the
+		// pre-extension messages so `context_with_system` detects trailing appends, trims,
+		// in-place mutations, prepends, or mid-list insertions by later `context` extensions.
+		// Keyed by per-emit `ctx` so concurrent `emitContext()` calls never overwrite each other.
 		pi.on("context", (event, ctx) => {
 			if (fallbackToLegacyContextPhase) {
 				return handleContextTransform(event, ctx, false);
@@ -2129,7 +2271,9 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			// only an edit accepted since the prompt shows whether it helped (if it did, the
 			// false-alarm check above has cancelled).
 			const edited = state.revision !== autoCompact.revision;
-			if (fits && !edited && autoCompact.requests < AUTO_COMPACT_PATIENCE) return { cancel: true };
+			if (fits && !edited && autoCompact.requests < AUTO_COMPACT_PATIENCE && autoCompact.failures < AUTO_COMPACT_PATIENCE) {
+				return { cancel: true };
+			}
 			recordCompaction(ctx, "pi-compaction", size, sizeSource, threshold);
 			ctx.ui.notify(
 				fits
@@ -2144,12 +2288,12 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			ctx.ui.notify(`pi-clm: the context (~${formatTokens(size)} of ${formatTokens(window)}) leaves no room for the model to compact it; Pi's compaction runs.`, "warning");
 			return undefined;
 		}
-		// The prompt is not sent as a message: the context hook adds it to every request, as a
-		// notice, until an edit is accepted (see there). Mid-run that is the very next request
-		// (Pi checks the threshold just before it); between runs, the next user prompt's. No
-		// run is started for it, nothing waits in a queue, and nothing is left over once the
-		// context is compacted.
-		autoCompact = { revision: state.revision, requests: 0, threshold };
+		// The prompt is not sent as a message: the context hook appends it as a notice (anchored
+		// once a real reply lands, and re-prompted once per patience window until an edit is
+		// accepted). Mid-run that is the very next request (Pi checks the threshold just before
+		// it); between runs, the next user prompt's. No run is started for it, nothing waits in
+		// a queue, and nothing is left over once the context is compacted.
+		autoCompact = { revision: state.revision, requests: 0, failures: 0, threshold };
 		recordCompaction(ctx, "clm-compact", size, sizeSource, threshold);
 		ctx.ui.notify(`pi-clm: the context is near the window (~${formatTokens(size)} of ${formatTokens(window)}); asking the model to compact it instead of Pi's summary.`, "info");
 		return { cancel: true };
@@ -2399,6 +2543,62 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		return patched;
 	});
 
+	// Commit staged notices to the reply that actually followed them (or return one-shot
+	// notices to `carriedNotices` when a request failed, was aborted, or was a blank probe).
+	// Pi emits `message_end` to extensions before persisting the assistant message, so the
+	// custom entry becomes an ancestor of that reply on every branch containing it.
+	pi.on("message_end", (event) => {
+		const message = event.message as {
+			role?: string;
+			stopReason?: string;
+			content?: unknown;
+			usage?: ResponseUsage;
+			timestamp?: number;
+		};
+		if (message?.role !== "assistant") return undefined;
+		const staged = stagedNotices;
+		stagedNotices = undefined;
+		if (!staged || staged.epoch !== lifecycleEpoch) return undefined;
+		if (isRealAssistantReply(message) && typeof message.timestamp === "number" && Number.isFinite(message.timestamp)) {
+			if (staged.notices.length > 0) {
+				const record: AnchoredNoticeRecord = {
+					version: 1,
+					revision: staged.revision,
+					replyAt: message.timestamp,
+					notices: staged.notices.map((item) => ({ ...item })),
+				};
+				anchoredNotices.set(record.replyAt, record);
+				try {
+					pi.appendEntry(LIVE_CONTEXT_NOTICES, record);
+				} catch {
+					// Keep in-memory anchor even if session persistence fails.
+				}
+			}
+			if (autoCompact && autoCompact.revision === staged.revision) {
+				autoCompact.failures = 0;
+				if (staged.autoCompactSentRequest !== undefined) {
+					autoCompact.lastPromptRequest = staged.autoCompactSentRequest;
+				}
+			}
+			return undefined;
+		}
+		// Non-real reply (error, abort, or blank probe abort): do not anchor; carry one-shot
+		// notices forward so they are not lost on retry.
+		if (staged.oneShots.length > 0 && staged.revision === state.revision) {
+			carriedNotices = {
+				revision: staged.revision,
+				notices: staged.oneShots.map((item) => ({ ...item })),
+			};
+		}
+		if (staged.countedAutoCompact && autoCompact && autoCompact.revision === staged.revision) {
+			if (autoCompact.requests > 0) autoCompact.requests -= 1;
+			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				autoCompact.failures += 1;
+			}
+		}
+		return undefined;
+	});
+
 	// Prefix-reuse records (src/stats.ts): observe each payload as sent, and record the prefix it
 	// reused when its reply ends. Accounting only — these handlers never return a change.
 	if (recorder) {
@@ -2568,6 +2768,8 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 
 	pi.on("session_compact", async (_event, ctx) => {
 		autoCompact = undefined;
+		stagedNotices = undefined;
+		carriedNotices = undefined;
 		persist(resetProjectionState(state, "Projection reset after native Pi compaction."));
 		lifecycleEpoch++;
 		turnBaseline = undefined;
@@ -2597,6 +2799,8 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		lifecycleEpoch++;
+		stagedNotices = undefined;
+		carriedNotices = undefined;
 		turnBaseline = undefined;
 		currentContextView = undefined;
 		ctx.ui.setStatus(STATUS_KEY, undefined);

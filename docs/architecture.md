@@ -32,7 +32,7 @@ Revision checkpoint — persisted as a Pi custom entry on the active branch
   not a final-wire snapshot.
 - **Mirror** is a text rendering of the effective context. Editing it is the only way the
   model changes its context. It is not byte-for-byte the provider input: the system prompt,
-  extension-managed annotation notes and the one-call notices are added outside it.
+  extension-managed annotation notes and anchored notices are added outside it.
 - **Revision checkpoint** records an accepted edit: which raw prefix it replaces (by
   count and SHA-256 digest), the resulting messages, size estimates, and a per-message edit
   trace.
@@ -302,13 +302,14 @@ as too long (it then compacts and retries once), and `manual` for `/compact`. In
   the manual `/compact`, which aborts the running agent and uses the same preparation step.
   Only a reserve larger than one turn adds (Pi's `compaction.reserveTokens`, see
   configuration.md) prevents that case.
-- A real `threshold` is cancelled, and from then on the `context` hook adds the
-  `/clm-compact` prompt to every request as a notice (with that request's size) until an
-  edit is accepted. Mid-run Pi checks just before the next model call, so that very request
-  carries it; after a run's last answer, the next user prompt's request does. It is not
-  sent as a message: a queued follow-up waited for the end of the run, arrived after the
-  final answer with a stale size, and piled up when Pi compacted meanwhile (found in an
-  end-to-end run against a mock vLLM).
+- A real `threshold` is cancelled, and from then on the `context` hook appends the
+  `/clm-compact` prompt as a notice (anchored once a real reply lands so consecutive turns
+  do not stack duplicates or break the prefix, and re-prompted once per patience window or
+  after a resume/fork until an edit is accepted). Mid-run Pi checks just before the next
+  model call, so that very request carries it; after a run's last answer, the next user
+  prompt's request does. It is not sent as a message: a queued follow-up waited for the end
+  of the run, arrived after the final answer with a stale size, and piled up when Pi
+  compacted meanwhile (found in an end-to-end run against a mock vLLM).
 - If the compaction turn would not fit (Pi's size + the prompt + 4096 tokens of reply room
   over the window), the model cannot do it: Pi's compaction runs at once.
 - While the prompt is pending, later `threshold` events are cancelled until an edit is
@@ -573,7 +574,15 @@ panel works on resume without extra persistence.
   edit.
 - Editing the body of a tool result turns its paired assistant message into text; the
   structured tool call is not kept.
-- Accept and reject notices are shown to the model for one request only.
+- Notices injected at the tail of a request (edit outcomes, budget reminders, continuity
+  size warnings, pin restorations, and automatic compaction prompts) are anchored to the
+  assistant reply that follows them (`live-context-notices` session entries) and woven back
+  immediately before that reply on subsequent requests (including after `/resume` or
+  `/tree`) until the next accepted edit, reset, or native compaction advances the revision.
+  This keeps request prefixes append-only for provider KV caches, Codex WebSocket
+  `previous_response_id` delta continuation, and encrypted reasoning verification; as with
+  the frozen continuity header, resolving a pin does not strip an already-anchored pin
+  restoration notice until the next edit or compaction.
 - Pi's `/compact` summarizes the raw transcript and resets the projection, and the branch
   summarizer reads the raw branch (§6).
 - Tool backends on another machine or in a container cannot see the mirror (§9).

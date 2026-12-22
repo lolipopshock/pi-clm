@@ -97,8 +97,10 @@ the reused prefix (`reusedTokens`, `reusedUnits`, `prefixOf`: the earlier reques
 and one content key per rebuilt message; and one line per Pi compaction.
 
 On the 16 sessions of a pilot, the rebuilt requests matched the 771 logged wire payloads
-message for message (6,395 messages), apart from pi-clm's per-request notices at the end, which
-are not in the session file and never lead a later request.
+message for message (6,395 messages), apart from unanchored per-request notices at the end
+of older sessions written before `live-context-notices` anchoring existed. When
+`live-context-notices` entries are present, `clm_replay.ts` weaves them back before each
+reply they preceded.
 
 The reused prefix is counted in prompt units: the system prompt and tool definitions (one
 unit, not in the session file; its size is estimated from the first request, or set with
