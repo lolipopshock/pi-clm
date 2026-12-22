@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import * as piAi from "@earendil-works/pi-ai";
 import type { Model } from "@earendil-works/pi-ai";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -18,12 +19,17 @@ import {
 	createProjectionCheckpoint,
 	PROJECTION_PREFIX_MISMATCH_REASON,
 	PROJECTION_SHORTER_REASON,
+	recoverProjectionAtEditBoundary,
 } from "../projection.ts";
 import { LIVE_CONTEXT_STATE } from "../state.ts";
-import { supportsCacheWarming } from "../system-context.ts";
+import { supportsCacheWarming, supportsContextWithSystem } from "../system-context.ts";
 import type { LiveContextMessage } from "../types.ts";
 
 const PI_VERSION = (piCodingAgent as { VERSION?: unknown }).VERSION;
+const HAS_CONTEXT_WITH_SYSTEM = supportsContextWithSystem(
+	PI_VERSION,
+	(piAi as { getCurrentSystemMessage?: unknown }).getCurrentSystemMessage,
+);
 const HAS_CACHE_WARMING = supportsCacheWarming(PI_VERSION);
 
 // The entry point reads `<agent dir>/pi-clm/settings.json`; keep the developer's own file out of these tests.
@@ -141,9 +147,24 @@ function createHarness(initialBranch: any[] = []): Harness {
 }
 
 async function emit(harness: Harness, name: string, event: any): Promise<any[]> {
+	const dispatchToContextWithSystem =
+		name === "context" && harness.handlers.has("context_with_system");
+	if (dispatchToContextWithSystem) {
+		for (const observer of harness.handlers.get("context") ?? []) {
+			await observer(event, harness.ctx);
+		}
+	}
+	const actualName = dispatchToContextWithSystem ? "context_with_system" : name;
 	const results: any[] = [];
-	for (const handler of harness.handlers.get(name) ?? []) {
-		results.push(await handler(event, harness.ctx));
+	for (const handler of harness.handlers.get(actualName) ?? []) {
+		const result = await handler(event, harness.ctx);
+		// Legacy tests emit `context` and read `result[0].messages` directly; when the extension
+		// returns `undefined` (unchanged) mimic Pi's ExtensionRunner keeping `event.messages`.
+		results.push(
+			dispatchToContextWithSystem && result === undefined && event && "messages" in event
+				? { messages: event.messages }
+				: result,
+		);
 	}
 	return results;
 }
@@ -2746,5 +2767,407 @@ describe("restored native snapshots", () => {
 			assert.equal(harness.branch.filter((entry) => entry.customType === LIVE_CONTEXT_STATE).length, 1,
 				"viewing a restored snapshot must not reset or rewrite the saved checkpoint");
 		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+});
+
+type ClmSessionOptions = {
+	branch?: any[];
+	config?: Parameters<typeof liveContextExtension>[1];
+	reason?: "startup" | "resume";
+	model?: any;
+	mode?: string;
+	emptySystemPrompt?: boolean;
+	leafToEnd?: boolean;
+};
+
+async function withClmSession<T>(opts: ClmSessionOptions, fn: (harness: Harness) => Promise<T>): Promise<T> {
+	const harness = createHarness(opts.branch);
+	if (opts.mode) harness.ctx.mode = opts.mode;
+	if (opts.model) harness.ctx.model = opts.model;
+	if (opts.emptySystemPrompt) harness.ctx.getSystemPrompt = () => "";
+	if (opts.leafToEnd) harness.ctx.sessionManager.getLeafId = () => harness.branch.at(-1)?.id ?? null;
+	liveContextExtension(harness.pi, { editingMode: "clm", ...opts.config });
+	await emit(harness, "session_start", { reason: opts.reason ?? "startup" });
+	try {
+		return await fn(harness);
+	} finally {
+		await emit(harness, "session_shutdown", {});
+	}
+}
+
+async function mirrorPathOf(harness: Harness, systemPrompt = "base"): Promise<string> {
+	const before = await emit(harness, "before_agent_start", { systemPrompt, systemPromptOptions: {} });
+	return String(before[0].systemPrompt).match(/mirrored at `([^`]+)`/)![1];
+}
+
+async function contextMessages(
+	harness: Harness,
+	messages: LiveContextMessage[],
+	event: "context" | "context_with_system" = "context",
+): Promise<LiveContextMessage[]> {
+	const payload = event === "context_with_system" ? { type: "context_with_system", messages } : { messages };
+	return ((await emit(harness, event, payload))[0]?.messages ?? messages) as LiveContextMessage[];
+}
+
+async function runTwoPhaseContext(
+	harness: Harness,
+	sys0: LiveContextMessage,
+	conv: LiveContextMessage[],
+	laterTransform: (messages: LiveContextMessage[]) => LiveContextMessage[],
+	callCtx: any = Object.create(harness.ctx),
+): Promise<LiveContextMessage[]> {
+	const input = structuredClone(conv);
+	const phase1 = await harness.handlers.get("context")![0]!({ type: "context", messages: input }, callCtx);
+	const afterLater = laterTransform((phase1?.messages ?? input) as LiveContextMessage[]);
+	const phase2 = await harness.handlers.get("context_with_system")![0]!({
+		type: "context_with_system",
+		messages: [sys0, ...afterLater],
+	}, callCtx);
+	return (phase2?.messages ?? [sys0, ...afterLater]) as LiveContextMessage[];
+}
+
+function createRebaseFixture(at: (seconds: number) => number) {
+	const u0: LiveContextMessage = { role: "user", content: "start", timestamp: at(1) };
+	const a0: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "old" }], stopReason: "stop", timestamp: at(2) };
+	const failure: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "err" }], stopReason: "error", timestamp: at(11) };
+	const u1: LiveContextMessage = { role: "user", content: "please compact", timestamp: at(100) };
+	const editCall: LiveContextMessage = {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "e1", name: "edit", arguments: {} }],
+		stopReason: "toolUse",
+		timestamp: at(101),
+	};
+	const editRes: LiveContextMessage = {
+		role: "toolResult", toolCallId: "e1", toolName: "edit",
+		content: [{ type: "text", text: "done" }], isError: false, timestamp: at(102),
+	};
+	const checkpoint = createProjectionCheckpoint({
+		revision: 1,
+		sourceMessages: [u0, a0, u1],
+		projectedMessages: [u0, { role: "custom", customType: "notes", content: "SUMMARY", timestamp: at(2) }],
+		beforeEstimate: 300, afterEstimate: 30, estimateUnit: "tokens",
+		createdAt: new Date(at(103)).toISOString(),
+		editTrace: { version: 1, sourceRevision: 0, sourceMessageCount: 3, outputMessageCount: 2, sources: [], additions: [] },
+	});
+	const stateEntry = {
+		type: "custom", id: "st-1", parentId: null, customType: LIVE_CONTEXT_STATE,
+		data: { version: 1, enabled: true, revision: 1, checkpoint },
+	};
+	return { u0, a0, failure, u1, editCall, editRes, checkpoint, stateEntry };
+}
+
+describe("context_with_system cache preservation", { skip: !HAS_CONTEXT_WITH_SYSTEM }, () => {
+	test("registers read-only context observer and context_with_system transformer on Pi >= 0.87.0, returning undefined when unchanged", async () => {
+		await withClmSession({}, async (harness) => {
+			assert.equal(harness.handlers.get("context")?.length ?? 0, 1);
+			assert.equal(harness.handlers.get("context_with_system")?.length ?? 0, 1);
+			const sys0: LiveContextMessage = { role: "system", content: "", sections: { preamble: "base" }, timestamp: 0 };
+			const sysDelta: LiveContextMessage = { role: "system", content: "", toolsAdded: [{ name: "web_search", description: "s", parameters: {} }], timestamp: 2 };
+			const user1: LiveContextMessage = { role: "user", content: "hello", timestamp: 1 };
+			const observerRes = await harness.handlers.get("context")![0]!({ type: "context", messages: [user1] }, harness.ctx);
+			assert.equal(observerRes, undefined, "context observer must return undefined so Pi never collapses system deltas");
+			const res = await emit(harness, "context_with_system", { type: "context_with_system", messages: [sys0, user1, sysDelta] });
+			assert.equal(res[0], undefined, "unchanged transcripts return undefined to preserve object references");
+		});
+	});
+
+	test("load-order compatibility: a later context extension appending varying trailing reminders does not invalidate CLM checkpoints", async () => {
+		await withClmSession({}, async (harness) => {
+			const mirrorPath = await mirrorPathOf(harness);
+			const sys0: LiveContextMessage = { role: "system", content: "", sections: { preamble: "base" }, timestamp: 0 };
+			const raw = rawConversation();
+			const appendCloned = (text: string) => (msgs: LiveContextMessage[]) => [
+				...structuredClone(msgs),
+				{ role: "custom", customType: "later-ext-notice", content: text, display: false, timestamp: Date.now() },
+			];
+
+			await runTwoPhaseContext(harness, sys0, raw, appendCloned("ephemeral reminder turn 1"));
+			const mirror = await readFile(mirrorPath, "utf8");
+			assert.doesNotMatch(mirror, /ephemeral reminder turn 1/, "later extension's trailing message stays out of mirror");
+			await writeFile(mirrorPath, compactSecondTurn(mirror), "utf8");
+			await emit(harness, "turn_end", {});
+
+			const uNext: LiveContextMessage = { role: "user", content: "follow-up", timestamp: 10 };
+			const turn2 = await runTwoPhaseContext(harness, sys0, [...raw, uNext], appendCloned("different ephemeral reminder turn 2"));
+			const text = JSON.stringify(turn2);
+			assert.doesNotMatch(text, /Discarded a stale projection/);
+			assert.match(text, /Investigation complete: parser\.ts is the only relevant file/);
+			assert.match(text, /different ephemeral reminder turn 2/);
+
+			// Concurrent emitContext calls with distinct `ctx` objects must not clobber each other's snapshot.
+			const ctxA = Object.create(harness.ctx);
+			const ctxB = Object.create(harness.ctx);
+			const convA = [...raw, uNext];
+			const convB = [...raw, uNext, { role: "user", content: "extra-b", timestamp: 11 } as LiveContextMessage];
+			const ephA: LiveContextMessage = { role: "custom", customType: "later-ext", content: "tail-A", display: false, timestamp: 12 };
+			const ephB: LiveContextMessage = { role: "custom", customType: "later-ext", content: "tail-B", display: false, timestamp: 13 };
+			await harness.handlers.get("context")![0]!({ type: "context", messages: convA }, ctxA);
+			await harness.handlers.get("context")![0]!({ type: "context", messages: convB }, ctxB);
+			const resA = await harness.handlers.get("context_with_system")![0]!({ type: "context_with_system", messages: [sys0, ...convA, ephA] }, ctxA);
+			const resB = await harness.handlers.get("context_with_system")![0]!({ type: "context_with_system", messages: [sys0, ...convB, ephB] }, ctxB);
+			assert.doesNotMatch(JSON.stringify(resA.messages), /Discarded a stale projection/);
+			assert.match(JSON.stringify(resA.messages), /tail-A/);
+			assert.doesNotMatch(JSON.stringify(resB.messages), /Discarded a stale projection/);
+			assert.match(JSON.stringify(resB.messages), /tail-B/);
+		});
+	});
+
+	test("prefix excluded bash and prefix/suffix observationCap keep cut points and system deltas exact", async () => {
+		await withClmSession({ config: { observationCap: { maxCharacters: 250 } } }, async (harness) => {
+			const sys0: LiveContextMessage = { role: "system", content: "", sections: { preamble: "base" }, toolsAdded: [{ name: "read", description: "r", parameters: {} }], timestamp: 0 };
+			const sysSuffix: LiveContextMessage = { role: "system", content: "", toolsAdded: [{ name: "later_tool", description: "l", parameters: {} }], timestamp: 10 };
+			const u1: LiveContextMessage = { role: "user", content: "task", timestamp: 1 };
+			const excludedBash: LiveContextMessage = { role: "bashExecution", command: "secret", output: "hidden", excludeFromContext: true, timestamp: 2 };
+			const bigPrefixTool: LiveContextMessage = { role: "toolResult", toolCallId: "c1", toolName: "bash", content: [{ type: "text", text: "P".repeat(600) }], isError: false, timestamp: 3 };
+			const bigSuffixTool: LiveContextMessage = { role: "toolResult", toolCallId: "c2", toolName: "bash", content: [{ type: "text", text: "S".repeat(600) }], isError: false, timestamp: 11 };
+
+			const cp = createProjectionCheckpoint({
+				revision: 1, sourceMessages: [u1, excludedBash], projectedMessages: [u1, bigPrefixTool],
+				beforeEstimate: 100, afterEstimate: 50, estimateUnit: "tokens",
+			});
+			harness.branch.push({ type: "custom", id: "st-1", parentId: null, customType: LIVE_CONTEXT_STATE, data: { version: 1, enabled: true, revision: 1, checkpoint: cp } });
+			await emit(harness, "session_tree", {});
+
+			const out = await contextMessages(harness, [sys0, u1, excludedBash, sysSuffix, bigSuffixTool], "context_with_system");
+			assert.deepEqual((out[0]!.toolsAdded as Array<{ name: string }>).map((t) => t.name), ["read"]);
+			assert.equal(out.includes(sysSuffix), true);
+			assert.match(JSON.stringify(out.find((m) => m.toolCallId === "c1")), /observation cap/);
+			assert.match(JSON.stringify(out.find((m) => m.toolCallId === "c2")), /observation cap/);
+		});
+	});
+
+	test("load-order fallback: later context extension trimming (cloned or in-place), prepending, or inserting mid-list preserves accepted CLM edits including on resume/tree first turn", async () => {
+		const sys0: LiveContextMessage = { role: "system", content: "", sections: { preamble: "base" }, timestamp: 0 };
+		const u0: LiveContextMessage = { role: "user", content: "Solve the task", timestamp: 1 };
+		const a0: LiveContextMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc-big", name: "bash", arguments: { command: "cat big.log" } }],
+			stopReason: "toolUse",
+			timestamp: 2,
+		};
+		const bigToolRes: LiveContextMessage = {
+			role: "toolResult", toolCallId: "tc-big", toolName: "bash",
+			content: [{ type: "text", text: "HUGE_REMOVED_TOOL_OUTPUT_".repeat(400) }], isError: false, timestamp: 3,
+		};
+		const a1: LiveContextMessage = { role: "assistant", content: "Investigated big.log", stopReason: "stop", timestamp: 4 };
+		const baseConv: LiveContextMessage[] = [u0, a0, bigToolRes, a1];
+
+		for (const mode of ["trim-clone", "trim-inplace", "prepend", "mid-insert"] as const) {
+			let turnCounter = 0;
+			const laterTransform = (msgs: LiveContextMessage[]): LiveContextMessage[] => {
+				turnCounter += 1;
+				if (mode === "trim-clone") {
+					return msgs.map((m) => (m.role === "toolResult" ? { ...m, content: [{ type: "text", text: "trimmed-clone" }] } : m));
+				}
+				if (mode === "trim-inplace") {
+					for (const m of msgs) {
+						if (m.role === "toolResult" && Array.isArray(m.content) && m.content[0]) {
+							(m.content[0] as { text: string }).text = `mutated-in-place-${turnCounter}`;
+						}
+					}
+					return msgs;
+				}
+				if (mode === "prepend") {
+					return [{ role: "custom", customType: "dyn-header", content: `hdr-${turnCounter}`, display: false, timestamp: turnCounter }, ...msgs];
+				}
+				const insertAt = Math.max(0, msgs.length - 1);
+				return [...msgs.slice(0, insertAt), { role: "custom", customType: "mid", content: `mid-${turnCounter}`, display: false, timestamp: turnCounter }, ...msgs.slice(insertAt)];
+			};
+
+			const assertCompacted = (msgs: LiveContextMessage[], label: string) => {
+				const text = JSON.stringify(msgs);
+				assert.doesNotMatch(text, /Discarded a stale projection/, `${mode}: ${label} keeps checkpoint`);
+				assert.match(text, /COMPACTED_SUMMARY_OK/, `${mode}: ${label} applies projection`);
+				assert.doesNotMatch(text, /HUGE_REMOVED_TOOL_OUTPUT_/, `${mode}: ${label} omits removed huge toolResult`);
+			};
+
+			await withClmSession({}, async (harness) => {
+				const mirrorPath = await mirrorPathOf(harness);
+				await runTwoPhaseContext(harness, sys0, baseConv, laterTransform);
+				const mirror = await readFile(mirrorPath, "utf8");
+				const compacted = mirror
+					.split(/(?=^\[\[CTX_TURN )/m)
+					.filter((b, idx) => idx === 0 || (!b.includes("HUGE_REMOVED_TOOL_OUTPUT_") && !b.includes("cat big.log")))
+					.join("")
+					.replace("Investigated big.log", "COMPACTED_SUMMARY_OK");
+				await writeFile(mirrorPath, compacted, "utf8");
+				await emit(harness, "turn_end", {});
+
+				const u2: LiveContextMessage = { role: "user", content: "follow-up", timestamp: 10 };
+				assertCompacted(await runTwoPhaseContext(harness, sys0, [...baseConv, u2], laterTransform), "turn 2");
+
+				await withClmSession({ branch: [...harness.branch], reason: "resume" }, async (resumed) => {
+					assertCompacted(await runTwoPhaseContext(resumed, sys0, [...baseConv, u2], laterTransform), "resume turn 1");
+
+					await emit(resumed, "session_tree", {});
+					const u3: LiveContextMessage = { role: "user", content: "after tree", timestamp: 11 };
+					assertCompacted(await runTwoPhaseContext(resumed, sys0, [...baseConv, u2, u3], laterTransform), "session_tree turn 1");
+
+					const tc2: LiveContextMessage = {
+						role: "assistant",
+						content: [{ type: "toolCall", id: "tc-2", name: "bash", arguments: { command: "echo hi" } }],
+						stopReason: "toolUse",
+						timestamp: 11.5,
+					};
+					const tr2: LiveContextMessage = {
+						role: "toolResult", toolCallId: "tc-2", toolName: "bash",
+						content: [{ type: "text", text: "raw-tool-result-2" }], isError: false, timestamp: 11.6,
+					};
+					await runTwoPhaseContext(resumed, sys0, [...baseConv, u2, u3, tc2, tr2], laterTransform);
+					const resumedMirrorPath = await mirrorPathOf(resumed);
+					const mirrorAfterFallback = await readFile(resumedMirrorPath, "utf8");
+					await writeFile(resumedMirrorPath, mirrorAfterFallback.replace("after tree", "EDITED_AFTER_FALLBACK"), "utf8");
+					await emit(resumed, "turn_end", {});
+
+					const u4: LiveContextMessage = { role: "user", content: "post-fallback edit check", timestamp: 12 };
+					const postFallbackText = JSON.stringify(await runTwoPhaseContext(resumed, sys0, [...baseConv, u2, u3, tc2, tr2, u4], laterTransform));
+					assert.doesNotMatch(postFallbackText, /Discarded a stale projection/, `${mode}: edit after fallback remains valid`);
+					assert.match(postFallbackText, /EDITED_AFTER_FALLBACK/, `${mode}: edit made after fallback applies cleanly`);
+				});
+			});
+		}
+	});
+
+	test("transition turn preserves later redaction extension both without and with an active checkpoint", async () => {
+		const sys0: LiveContextMessage = { role: "system", content: "", sections: { preamble: "base" }, timestamp: 0 };
+		const u0: LiveContextMessage = { role: "user", content: "check logs", timestamp: 1 };
+		const a0: LiveContextMessage = { role: "assistant", content: "Old verbose step", stopReason: "stop", timestamp: 2 };
+		const secretTool: LiveContextMessage = {
+			role: "toolResult", toolCallId: "sec-1", toolName: "bash",
+			content: [{ type: "text", text: "token=SECRET_KEY_123" }], isError: false, timestamp: 3,
+		};
+		const redact = (msgs: LiveContextMessage[]): LiveContextMessage[] =>
+			msgs.map((m) =>
+				m.role === "toolResult" && Array.isArray(m.content)
+					? { ...m, content: m.content.map((p: any) => (typeof p?.text === "string" ? { ...p, text: p.text.replace(/SECRET_KEY_123/g, "[REDACTED]") } : p)) }
+					: m,
+			);
+		const assertRedacted = (msgs: LiveContextMessage[], label: string) => {
+			const text = JSON.stringify(msgs);
+			assert.doesNotMatch(text, /SECRET_KEY_123/, `${label}: must never leak unredacted secret`);
+			assert.match(text, /\[REDACTED\]/, `${label}: preserves redaction`);
+			return text;
+		};
+
+		await withClmSession({}, async (noCp) => {
+			assertRedacted(await runTwoPhaseContext(noCp, sys0, [u0, secretTool], redact), "no-checkpoint transition");
+		});
+
+		const cp = createProjectionCheckpoint({
+			revision: 1,
+			sourceMessages: [u0, a0],
+			projectedMessages: [u0, { role: "custom", customType: "notes", content: "COMPACT_PREFIX", timestamp: 2 }],
+			beforeEstimate: 100, afterEstimate: 20, estimateUnit: "tokens",
+		});
+		const cpEntry = { type: "custom", id: "st-1", parentId: null, customType: LIVE_CONTEXT_STATE, data: { version: 1, enabled: true, revision: 1, checkpoint: cp } };
+		await withClmSession({ branch: [cpEntry], reason: "resume" }, async (withCp) => {
+			const text = assertRedacted(await runTwoPhaseContext(withCp, sys0, [u0, a0, secretTool], redact), "checkpoint transition");
+			assert.match(text, /COMPACT_PREFIX/);
+			assert.doesNotMatch(text, /Old verbose step/);
+		});
+
+		const longSecretTool: LiveContextMessage = {
+			role: "toolResult", toolCallId: "sec-long", toolName: "bash",
+			content: [{ type: "text", text: `token=SECRET_KEY_123 ${"x".repeat(800)}` }], isError: false, timestamp: 4,
+		};
+		await withClmSession({ branch: [cpEntry], config: { observationCap: { maxCharacters: 250 } }, reason: "resume" }, async (withCap) => {
+			const text = assertRedacted(await runTwoPhaseContext(withCap, sys0, [u0, a0, longSecretTool], redact), "observationCap + checkpoint transition");
+			assert.match(text, /COMPACT_PREFIX/);
+		});
+
+		const secretCall: LiveContextMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "sec-1", name: "bash", arguments: { command: "env" } }],
+			stopReason: "toolUse",
+			timestamp: 2.5,
+		};
+		await withClmSession({}, async (editor) => {
+			const mirrorPath = await mirrorPathOf(editor);
+			await contextMessages(editor, [sys0, u0, secretCall, secretTool], "context_with_system");
+			const mirror = await readFile(mirrorPath, "utf8");
+			await writeFile(mirrorPath, mirror.replace("token=SECRET_KEY_123", "edited token=SECRET_KEY_123"), "utf8");
+			await emit(editor, "turn_end", {});
+
+			await withClmSession({ branch: [...editor.branch], reason: "resume" }, async (resumed) => {
+				assertRedacted(await runTwoPhaseContext(resumed, sys0, [u0, secretCall, secretTool], redact), "lowered custom-note secret");
+			});
+		});
+	});
+
+	test("preserves mid-conversation system deltas across budget notices and after an active checkpoint", async () => {
+		await withClmSession({
+			config: { budget: { contextBudget: 500, remindAtFractions: [0.5], remindAtReserve: false } },
+			model: { contextWindow: 500, maxTokens: 256 },
+			emptySystemPrompt: true,
+		}, async (harness) => {
+			const mirrorPath = await mirrorPathOf(harness);
+			const sys0: LiveContextMessage = { role: "system", content: "", sections: { preamble: "base" }, toolsAdded: [{ name: "read", description: "r", parameters: {} }], timestamp: 0 };
+			const sysTools: LiveContextMessage = { role: "system", content: "", toolsAdded: [{ name: "web_search", description: "s", parameters: {} }], timestamp: 2 };
+			const raw = rawConversation();
+
+			const withNotice = await contextMessages(harness, [sys0, raw[0], sysTools, raw[1]], "context_with_system");
+			[sys0, raw[0], sysTools, raw[1]].forEach((expected, i) => assert.equal(withNotice[i], expected));
+			assert.equal(withNotice[4]?.customType, "live-context-notice");
+
+			const mirror = await readFile(mirrorPath, "utf8");
+			await writeFile(mirrorPath, compactSecondTurn(mirror), "utf8");
+			await emit(harness, "turn_end", {});
+
+			const afterEdit: LiveContextMessage = { role: "user", content: "next", timestamp: 20 };
+			const sysLater: LiveContextMessage = { role: "system", content: "", toolsAdded: [{ name: "mcp_extra", description: "e", parameters: {} }], timestamp: 19 };
+			await contextMessages(harness, [sys0, raw[0], sysTools, raw[1]], "context_with_system");
+			const turnAfter = await contextMessages(harness, [sys0, raw[0], sysTools, raw[1], sysLater, afterEdit], "context_with_system");
+			assert.deepEqual((turnAfter[0]!.toolsAdded as Array<{ name: string }>).map((t) => t.name), ["read", "web_search"]);
+			assert.equal(turnAfter.at(-2), sysLater, "post-cut system delta stays verbatim in suffix");
+			assert.equal(turnAfter.at(-1), afterEdit);
+
+			const sysEvenLater: LiveContextMessage = { role: "system", content: "", toolsAdded: [{ name: "mcp_second", description: "e2", parameters: {} }], timestamp: 30 };
+			const turnLater = await contextMessages(
+				harness,
+				[sys0, raw[0], sysTools, raw[1], sysLater, afterEdit, sysEvenLater, { role: "user", content: "more", timestamp: 31 }],
+				"context_with_system",
+			);
+			assert.deepEqual(turnLater[0], turnAfter[0], "headSystem remains byte-identical across subsequent suffix deltas");
+			assert.equal(turnLater[turnLater.length - 2], sysEvenLater);
+		});
+	});
+
+	test("rebaseRecoveredProjection preserves the same prefix cut point across recovery turn, next turn, and second resume", async () => {
+		const at = (seconds: number) => 1_790_000_000_000 + seconds * 1_000;
+		const { u0, a0, failure, u1, editCall, editRes, checkpoint, stateEntry } = createRebaseFixture(at);
+		const sys0: LiveContextMessage = { role: "system", content: "", sections: { preamble: "base" }, toolsAdded: [{ name: "read", description: "r", parameters: {} }], timestamp: at(0) };
+		const sysSuffix: LiveContextMessage = { role: "system", content: "", toolsAdded: [{ name: "mcp_suffix", description: "s", parameters: {} }], timestamp: at(400) };
+		const uAfter: LiveContextMessage = { role: "user", content: "continue", timestamp: at(500) };
+		const fullWithSuffix: LiveContextMessage[] = [sys0, u0, a0, failure, u1, editCall, editRes, sysSuffix, uAfter];
+
+		await withClmSession({ branch: [stateEntry], reason: "resume" }, async (harness) => {
+			const turn1 = await contextMessages(harness, fullWithSuffix, "context_with_system");
+			const head1 = turn1[0]!;
+			assert.deepEqual((head1.toolsAdded as Array<{ name: string }>).map((t) => t.name), ["read"]);
+			assert.ok(turn1.includes(sysSuffix), "recovery turn keeps suffix system delta in suffix");
+
+			const rebasedState = harness.branch.filter((entry) => entry.customType === LIVE_CONTEXT_STATE).at(-1).data;
+			assert.equal(rebasedState.checkpoint.originRevision, 1);
+			assert.equal(rebasedState.checkpoint.createdAt, checkpoint.createdAt);
+			assert.equal(rebasedState.checkpoint.createdAtEditBoundary, true);
+
+			const secondLostRecovery = recoverProjectionAtEditBoundary([u1, editCall, editRes, uAfter], rebasedState.checkpoint, { lostHistory: true });
+			assert.equal(secondLostRecovery.valid, true);
+			if (secondLostRecovery.valid) {
+				assert.equal(secondLostRecovery.boundary, 1, "prefers editCall (lastReplyAtOrBefore) over end of history");
+				assert.deepEqual(secondLostRecovery.suffix, [editCall, editRes, uAfter]);
+			}
+
+			const uNext: LiveContextMessage = { role: "user", content: "one more", timestamp: at(600) };
+			const turn2 = await contextMessages(harness, [...fullWithSuffix, uNext], "context_with_system");
+			assert.deepEqual(turn2[0], head1, "next turn after recovery keeps the exact same headSystem");
+			assert.ok(turn2.includes(sysSuffix));
+
+			await withClmSession({ branch: [...harness.branch], reason: "resume" }, async (resumedAgain) => {
+				const turn3 = await contextMessages(resumedAgain, [...fullWithSuffix, uNext], "context_with_system");
+				assert.deepEqual(turn3[0], head1, "second resume keeps the exact same headSystem and cut point");
+				assert.ok(turn3.includes(sysSuffix));
+			});
+		});
 	});
 });

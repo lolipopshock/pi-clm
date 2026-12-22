@@ -18,6 +18,11 @@ export function selectProtectedMessageIndexes(messages: LiveContextMessage[]): S
 	return protectedIndexes;
 }
 
+/** True when Pi excludes a bash execution (`!!` prefix) from LLM context. */
+export function isExcludedBashMessage(message: LiveContextMessage): boolean {
+	return message.role === "bashExecution" && message.excludeFromContext === true;
+}
+
 /**
  * Messages Pi drops from the provider request (bash executions run with the exclusion
  * prefix) must also stay out of the mirror, the shrink accounting, and the projection.
@@ -25,9 +30,7 @@ export function selectProtectedMessageIndexes(messages: LiveContextMessage[]): S
  * deliberately excluded content into LLM context.
  */
 export function selectContextVisibleMessages(messages: LiveContextMessage[]): LiveContextMessage[] {
-	return messages.filter(
-		(message) => !(message.role === "bashExecution" && message.excludeFromContext === true),
-	);
+	return messages.filter((message) => !isExcludedBashMessage(message));
 }
 
 export const DEFAULT_PRESSURE_TIERS: readonly number[] = [50, 75];

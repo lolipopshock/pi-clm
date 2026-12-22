@@ -42,12 +42,13 @@ Revision checkpoint — persisted as a Pi custom entry on the active branch
 ```text
 before_agent_start   contribute the editing protocol + mirror path as a prompt section
                     (legacy Pi: append to the returned system prompt)
-context(raw)         1. validate the active checkpoint against the raw prefix
+context_with_system  (Pi >= 0.87.0; legacy Pi < 0.87.0 uses `context(raw)` directly)
+                     1. validate the active checkpoint against the non-system raw prefix
                      2. effective = checkpoint.messages ++ raw suffix
                      3. drop messages Pi excludes from the request
                      4. render effective → mirror file (atomic write)
                      5. append notices: last edit outcome, budget reminder
-                     6. return effective to Pi
+                     6. weave projected conversation back with mid-conversation system deltas
 provider request     the model sees the effective context
 assistant turn       the model may rewrite the mirror with bash/python/edit/write
 turn_end             1. read the mirror; unchanged → nothing to do
@@ -157,11 +158,27 @@ annotations are `live-context-annotation` entries.
 
 A checkpoint anchors to the digest of the messages this extension receives, so a context
 extension loaded *before* pi-clm whose transform varies between calls invalidates it.
-Load pi-clm before such varying `context` transforms. Even a changing injected timestamp
-can invalidate the prefix; strict digest validation is deliberately retained. Two
-consecutive invalidations raise a user-facing warning. Native prompt sections avoid
-pi-clm's whole-prompt override, but do not make arbitrary conversation transforms
-order-independent.
+Load pi-clm before such varying `context` transforms. On Pi >= 0.87.0 pi-clm transforms
+in `context_with_system` to keep mid-conversation `role: "system"` deltas intact for prompt
+caching, while using a read-only `context` observer at its own load-order position so
+trailing ephemeral messages appended by later `context` extensions stay outside the
+checkpoint prefix. If a later legacy `context` extension rewrites, trims (including in-place mutation),
+redacts, prepends, or inserts non-tail messages (which causes Pi's `restoreSystemMessages()`
+to collapse system deltas before `context_with_system` runs anyway), pi-clm switches to
+Phase 1 (`context`) for all subsequent turns in the process (deep-cloning its Phase 1 return
+so in-place mutations cannot corrupt internal baselines). On the single transition turn,
+pi-clm preserves the later extension's redactions/trims (mapping same-length rewrites onto
+projected messages when a checkpoint is active, and keeping the later extension's output
+whenever no projection applies or deletions cannot be aligned) while applying active
+checkpoints immediately for pure prepends/insertions and aligned rewrites. Note that once
+pi-clm runs ahead of a later redaction extension, edited messages are lowered to `custom`
+notes (and newly authored sourceless notes on a restart's single transition turn are not
+seen by a later extension), so security/redaction extensions should load *before* pi-clm
+(and scan all message roles if loaded after). Even a changing injected timestamp from an
+*earlier* extension can invalidate the prefix; strict digest validation is deliberately
+retained. Two consecutive invalidations raise a user-facing warning. Native prompt
+sections avoid pi-clm's whole-prompt override, but do not make arbitrary conversation
+transforms order-independent.
 
 On Pi >= 0.86.0 with CacheWarmer enabled, `before_provider_request` exposes only the wire
 payload (without a warm/request-id flag) and later `cache_warming_decision` handlers can

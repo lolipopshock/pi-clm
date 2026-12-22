@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import * as piAi from "@earendil-works/pi-ai";
 import { StringEnum } from "@earendil-works/pi-ai";
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import {
@@ -22,7 +23,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { applyContextDocument, renderContextDocument } from "./context-document.ts";
+import { applyContextDocument, canonicalMessage, renderContextDocument } from "./context-document.ts";
 import {
 	CONTINUITY_SIZE_WARNING_TOKENS,
 	DEFAULT_RECALL_TOKENS,
@@ -60,7 +61,14 @@ import {
 	type BudgetReading,
 } from "./budget.ts";
 import { hasWarmOutputCap, promptFingerprint, StatsRecorder, STATS_ENTRY, type ResponseUsage } from "./stats.ts";
-import { supportsCacheWarming } from "./system-context.ts";
+import {
+	alignNonTailRewriteTransition,
+	supportsCacheWarming,
+	supportsContextWithSystem,
+	weaveNoStoreWithSystem,
+	weaveWithSystemMessages,
+	type SystemMessageMerger,
+} from "./system-context.ts";
 import { classifyMirrorToolCall } from "./mirror-guard.ts";
 import { capObservations, resolveObservationCap, type ObservationCapPolicy } from "./observation.ts";
 import { PressureTracker, selectContextVisibleMessages } from "./policy.ts";
@@ -310,6 +318,20 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	/** Fingerprint of the most recent non-warming request's prompt, used to tag CacheWarmer replays. */
 	let lastRealPromptKey: string | undefined;
 	const warmCandidatePromptKeys = new Set<string>();
+	/**
+	 * Pre-extension conversation snapshots captured by pi-clm's read-only `context` observer on
+	 * Pi >= 0.87.0, keyed by per-emit `ctx` so concurrent `emitContext()` calls stay isolated.
+	 */
+	const preContextSnapshots = new WeakMap<
+		object,
+		{ messages: LiveContextMessage[]; canonicals: string[] }
+	>();
+	/**
+	 * Latches to true if a later legacy `context` extension rewrites, trims, prepends, or inserts
+	 * non-tail messages; subsequent turns transform directly in Phase 1 (`context`) so pi-clm's
+	 * load-order guarantee holds.
+	 */
+	let fallbackToLegacyContextPhase = false;
 	let budgetPolicy = resolveBudgetPolicy(options.budget);
 	let observationCap = resolveObservationCap(options.observationCap);
 	const calibrator = new EstimateCalibrator({ initial: options.estimateFactor });
@@ -943,8 +965,14 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	): void {
 		const revision = state.revision + 1;
 		const at = new Date().toISOString();
-		const beforeTokens = estimateLiveContextTokens(selectContextVisibleMessages(rawMessages));
-		const afterTokens = estimateLiveContextTokens(selectContextVisibleMessages(recovery.messages));
+		// Anchor the rebased checkpoint strictly to the recovered raw prefix rather than absorbing
+		// the trailing suffix, so system deltas inside the suffix stay at the exact same cut point
+		// on both the recovery turn and every subsequent turn.
+		const prefixRawCount = Math.max(0, rawMessages.length - recovery.suffix.length);
+		const rebasedSource = rawMessages.slice(0, prefixRawCount);
+		const rebasedProjected = target.projectedMessages;
+		const beforeTokens = estimateLiveContextTokens(selectContextVisibleMessages(rebasedSource));
+		const afterTokens = estimateLiveContextTokens(selectContextVisibleMessages(rebasedProjected));
 		const anchor = recovery.anchorRevision === undefined
 			? "the session start"
 			: `revision ${recovery.anchorRevision}`;
@@ -967,12 +995,14 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				` rebased as revision ${revision}.`;
 		const checkpoint = createProjectionCheckpoint({
 			revision,
-			sourceMessages: rawMessages,
-			projectedMessages: recovery.messages,
+			sourceMessages: rebasedSource,
+			projectedMessages: rebasedProjected,
 			beforeEstimate: beforeTokens,
 			afterEstimate: afterTokens,
 			estimateUnit: "tokens",
-			createdAt: at,
+			createdAt: target.createdAt,
+			originRevision: target.originRevision ?? target.revision,
+			createdAtEditBoundary: Boolean(target.editTrace || target.createdAtEditBoundary),
 		});
 		persist({
 			version: 1,
@@ -1573,8 +1603,63 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		return { systemPrompt: [event.systemPrompt, guidance].join("\n\n") };
 	});
 
-	pi.on("context", async (event, ctx) => {
-		const rawMessages = asLiveMessages(event.messages);
+	const piVersion = (piCodingAgent as { VERSION?: unknown }).VERSION;
+	const piGetCurrentSystemMessage = (piAi as { getCurrentSystemMessage?: SystemMessageMerger }).getCurrentSystemMessage;
+	const useContextWithSystem = supportsContextWithSystem(piVersion, piGetCurrentSystemMessage);
+	const useCacheWarmingGuard = supportsCacheWarming(piVersion);
+
+	async function handleContextTransform(
+		event: { messages: AgentMessage[] },
+		ctx: ExtensionContext,
+		withSystem: boolean,
+	): Promise<{ messages: AgentMessage[] } | undefined> {
+		const observedSnapshot = withSystem ? preContextSnapshots.get(ctx) : undefined;
+		if (withSystem) preContextSnapshots.delete(ctx);
+
+		const fullMessages = asLiveMessages(event.messages);
+		let baseFullMessages = fullMessages;
+		let laterExtensionTail: LiveContextMessage[] = [];
+		let nonTailRewriteTransition: {
+			observedCanonicals: string[];
+			allNonSystem: LiveContextMessage[];
+		} | undefined;
+		let rawMessages: LiveContextMessage[];
+		if (withSystem) {
+			const allNonSystem = fullMessages.filter((message) => message.role !== "system");
+			if (observedSnapshot !== undefined) {
+				const { messages: observedMessages, canonicals: observedCanonicals } = observedSnapshot;
+				const prefixMatches =
+					allNonSystem.length >= observedCanonicals.length &&
+					observedCanonicals.every(
+						(canonical, index) => canonicalMessage(allNonSystem[index]!) === canonical,
+					);
+				if (prefixMatches && allNonSystem.length > observedCanonicals.length) {
+					let remainingTrailing = allNonSystem.length - observedCanonicals.length;
+					let laterTailStart = fullMessages.length;
+					for (let index = fullMessages.length - 1; index >= 0 && remainingTrailing > 0; index--) {
+						if (fullMessages[index]!.role === "system") continue;
+						remainingTrailing -= 1;
+						if (remainingTrailing === 0) {
+							laterTailStart = index;
+							break;
+						}
+					}
+					baseFullMessages = fullMessages.slice(0, laterTailStart);
+					laterExtensionTail = fullMessages.slice(laterTailStart);
+					rawMessages = observedMessages;
+				} else if (prefixMatches) {
+					rawMessages = allNonSystem;
+				} else {
+					fallbackToLegacyContextPhase = true;
+					nonTailRewriteTransition = { observedCanonicals, allNonSystem };
+					rawMessages = observedMessages;
+				}
+			} else {
+				rawMessages = allNonSystem;
+			}
+		} else {
+			rawMessages = fullMessages;
+		}
 		if (!state.enabled) {
 			turnBaseline = undefined;
 			continuitySize.observe(0);
@@ -1583,17 +1668,24 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		if (!store) {
 			turnBaseline = undefined;
 			const managedContinuity = continuityMessage(ctx, rawMessages);
-			const output = [...withManagedContinuity(rawMessages, managedContinuity)];
 			const sizeNotice = continuitySizeNotice(managedContinuity);
-			if (sizeNotice) {
-				output.push({
+			const noticeMessages: LiveContextMessage[] = sizeNotice
+				? [{
 					role: "custom",
 					customType: NOTICE_TYPE,
 					content: sizeNotice,
 					display: false,
 					timestamp: Date.now(),
-				});
+				}]
+				: [];
+			if (withSystem) {
+				const woven = weaveNoStoreWithSystem(baseFullMessages, managedContinuity, editingMode, noticeMessages);
+				if (!woven) return undefined;
+				return {
+					messages: asAgentMessages(laterExtensionTail.length > 0 ? [...woven, ...laterExtensionTail] : woven),
+				};
 			}
+			const output = [...withManagedContinuity(rawMessages, managedContinuity), ...noticeMessages];
 			return output.length === rawMessages.length ? undefined : { messages: asAgentMessages(output) };
 		}
 
@@ -1645,9 +1737,23 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			}
 			queueOutcomeNotice(notice);
 		}
+		const hasProjection = projection.valid && state.checkpoint !== undefined;
 		const visibleRawMessages = selectContextVisibleMessages(rawMessages);
-		effectiveMessages = selectContextVisibleMessages(effectiveMessages);
-		if (editingMode === "clm") effectiveMessages = capObservations(effectiveMessages, observationCap);
+		let projectedPrefixVisible: LiveContextMessage[] = [];
+		let tailVisible: LiveContextMessage[];
+		if (hasProjection) {
+			const projectedPrefixRaw = projection.messages.slice(0, projection.messages.length - suffixMessages.length);
+			projectedPrefixVisible = selectContextVisibleMessages(projectedPrefixRaw);
+			tailVisible = selectContextVisibleMessages(suffixMessages);
+			if (editingMode === "clm") {
+				projectedPrefixVisible = capObservations(projectedPrefixVisible, observationCap);
+				tailVisible = capObservations(tailVisible, observationCap);
+			}
+			effectiveMessages = [...projectedPrefixVisible, ...tailVisible];
+		} else {
+			tailVisible = editingMode === "clm" ? capObservations(visibleRawMessages, observationCap) : visibleRawMessages;
+			effectiveMessages = tailVisible;
+		}
 		// Learn from the provider's count of the previous request before estimating this one.
 		if (editingMode === "clm") calibrator.observe(lastProviderReportedTokens(rawMessages));
 		const visibleSuffixMessages = selectContextVisibleMessages(suffixMessages);
@@ -1697,7 +1803,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			ctx.ui.notify(pendingNotice ?? message, "error");
 		}
 
-		const output = [...modelEffectiveMessages];
 		const outcomeNotice = pendingNotice;
 		const sizeNotice = continuitySizeNotice(managedContinuity);
 		const notices = [
@@ -1722,18 +1827,17 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			const prompt = autoCompactPrompt(ctx, estimateRequestTokens(ctx, modelEffectiveMessages, notices), autoCompact.threshold);
 			if (prompt) notices.push(prompt);
 		}
-		for (const notice of notices) {
-			output.push({
-				role: "custom",
-				customType: NOTICE_TYPE,
-				content: notice,
-				display: false,
-				timestamp: Date.now(),
-			});
-		}
+		const noticeMessages: LiveContextMessage[] = notices.map((notice) => ({
+			role: "custom",
+			customType: NOTICE_TYPE,
+			content: notice,
+			display: false,
+			timestamp: Date.now(),
+		}));
+		const nonSystemOutput = [...modelEffectiveMessages, ...noticeMessages];
 		if (editingMode === "clm") {
 			calibrator.record(
-				estimateTextTokens(ctx.getSystemPrompt?.() ?? "") + estimateLiveContextTokens(output),
+				estimateTextTokens(ctx.getSystemPrompt?.() ?? "") + estimateLiveContextTokens(nonSystemOutput),
 				rawMessages.length,
 			);
 		}
@@ -1748,8 +1852,69 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			}
 		}
 		lastRequestRevision = state.revision;
-		return { messages: asAgentMessages(output) };
-	});
+		if (withSystem) {
+			if (nonTailRewriteTransition) {
+				const headSystem = piGetCurrentSystemMessage!(fullMessages);
+				const transitionEffective = alignNonTailRewriteTransition({
+					hasProjection,
+					editingMode,
+					observationCap,
+					rawMessages,
+					observedCanonicals: nonTailRewriteTransition.observedCanonicals,
+					allNonSystem: nonTailRewriteTransition.allNonSystem,
+					projectionMessages: projection.messages,
+					suffixLength: suffixMessages.length,
+					effectiveMessages,
+				});
+				const transitionBody = [...withManagedContinuity(transitionEffective, managedContinuity), ...noticeMessages];
+				return {
+					messages: asAgentMessages(headSystem ? [headSystem, ...transitionBody] : transitionBody),
+				};
+			}
+			const woven = weaveWithSystemMessages({
+				fullMessages: baseFullMessages,
+				hasProjection,
+				prefixRawCount: rawMessages.length - suffixMessages.length,
+				projectedPrefixVisible,
+				tailVisible,
+				managedContinuity,
+				editingMode,
+				notices: noticeMessages,
+				mergeSystemMessages: piGetCurrentSystemMessage!,
+			});
+			if (!woven) return undefined;
+			return {
+				messages: asAgentMessages(laterExtensionTail.length > 0 ? [...woven, ...laterExtensionTail] : woven),
+			};
+		}
+		return {
+			messages: asAgentMessages(fallbackToLegacyContextPhase ? structuredClone(nonSystemOutput) : nonSystemOutput),
+		};
+	}
+
+	if (useContextWithSystem) {
+		pi.on("context", (event, ctx) => {
+			if (fallbackToLegacyContextPhase) {
+				return handleContextTransform(event, ctx, false);
+			}
+			const observed = asLiveMessages(event.messages);
+			preContextSnapshots.set(ctx, {
+				messages: structuredClone(observed),
+				canonicals: observed.map((message) => canonicalMessage(message)),
+			});
+			return undefined;
+		});
+		// SAFETY: `context_with_system` exists in Pi >= 0.87.0; Pi 0.85 type definitions omit this overload.
+		(pi.on as (
+			event: string,
+			handler: (event: { messages: AgentMessage[] }, ctx: ExtensionContext) => Promise<{ messages: AgentMessage[] } | undefined>,
+		) => void)("context_with_system", async (event, ctx) => {
+			if (fallbackToLegacyContextPhase && !preContextSnapshots.has(ctx)) return undefined;
+			return handleContextTransform(event, ctx, true);
+		});
+	} else {
+		pi.on("context", (event, ctx) => handleContextTransform(event, ctx, false));
+	}
 
 	// Pi's compaction summarizes the raw session history since its last compaction, which still
 	// holds everything the model's edits removed: in long CLM runs many times the window, so the
@@ -2012,9 +2177,6 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		}
 		mirrorMutationSeen = true;
 	});
-
-	const piVersion = (piCodingAgent as { VERSION?: unknown }).VERSION;
-	const useCacheWarmingGuard = supportsCacheWarming(piVersion);
 
 	function recordWarmCandidate(promptKey: string | undefined): void {
 		if (!promptKey) return;

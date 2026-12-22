@@ -93,7 +93,9 @@ export function isProjectionCheckpoint(value: unknown): value is ProjectionCheck
 		typeof checkpoint.afterEstimate === "number" &&
 		(checkpoint.estimateUnit === undefined || checkpoint.estimateUnit === "characters" || checkpoint.estimateUnit === "tokens") &&
 		typeof checkpoint.createdAt === "string" &&
-		(checkpoint.editTrace === undefined || isContextEditTrace(checkpoint.editTrace))
+		(checkpoint.editTrace === undefined || isContextEditTrace(checkpoint.editTrace)) &&
+		(checkpoint.originRevision === undefined || (Number.isInteger(checkpoint.originRevision) && checkpoint.originRevision >= 0)) &&
+		(checkpoint.createdAtEditBoundary === undefined || typeof checkpoint.createdAtEditBoundary === "boolean")
 	);
 }
 
