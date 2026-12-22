@@ -42,7 +42,11 @@ summary quality or arbitrary third-party behavior.
 
 - A varying `context` transform before CLM can still invalidate its exact-prefix
   checkpoint, even when only an injected timestamp changes. Prefer CLM before those
-  transforms; do not ignore unmatched source prefixes.
+  transforms; do not ignore unmatched source prefixes. On Pi >= 0.87.0 CLM runs in
+  `context_with_system` to keep mid-conversation system deltas intact, while keeping
+  trailing appends from later `context` extensions outside the checkpoint and falling back
+  to the `context` phase if a later `context` extension rewrites or prepends non-tail
+  messages.
 - Continuity ordering (issue #1) is a separate change: managed continuity leads the
   conversation in CLM mode. It does not guarantee every provider cache continuation.
 - Prompt-only usage accounting is a separate budgeting correction.

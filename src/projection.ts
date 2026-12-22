@@ -20,6 +20,13 @@ export interface ProjectionCheckpoint {
 	createdAt: string;
 	/** Provenance for the accepted edit that produced projectedMessages. */
 	editTrace?: ContextEditTrace;
+	/** Original edit revision when this checkpoint was rebased during resume recovery. */
+	originRevision?: number;
+	/**
+	 * True when a rebased checkpoint retained an edit's turn-end `createdAt`, so a later
+	 * boundary recovery should still prefer the reply at or before `createdAt`.
+	 */
+	createdAtEditBoundary?: boolean;
 }
 
 export type ProjectionApplication =
@@ -119,6 +126,8 @@ export function createProjectionCheckpoint(options: {
 	estimateUnit?: "characters" | "tokens";
 	createdAt?: string;
 	editTrace?: ContextEditTrace;
+	originRevision?: number;
+	createdAtEditBoundary?: boolean;
 }): ProjectionCheckpoint {
 	const checkpoint: ProjectionCheckpoint = {
 		version: 1,
@@ -131,6 +140,8 @@ export function createProjectionCheckpoint(options: {
 		estimateUnit: options.estimateUnit,
 		createdAt: options.createdAt ?? new Date().toISOString(),
 		editTrace: options.editTrace,
+		...(options.originRevision !== undefined ? { originRevision: options.originRevision } : {}),
+		...(options.createdAtEditBoundary !== undefined ? { createdAtEditBoundary: options.createdAtEditBoundary } : {}),
 	};
 
 	// Fail at creation time rather than writing an unserializable custom session entry.
@@ -299,7 +310,8 @@ export function recoverProjectionAtEditBoundary(
 		else if (firstReplyAfter < 0) firstReplyAfter = index;
 	}
 	if (firstReplyAfter < 0) firstReplyAfter = rawMessages.length;
-	const candidates = checkpoint.editTrace ? [lastReplyAtOrBefore, firstReplyAfter] : [firstReplyAfter, lastReplyAtOrBefore];
+	const preferAtOrBefore = Boolean(checkpoint.editTrace || checkpoint.createdAtEditBoundary);
+	const candidates = preferAtOrBefore ? [lastReplyAtOrBefore, firstReplyAfter] : [firstReplyAfter, lastReplyAtOrBefore];
 	const expected = checkpoint.sourceMessageCount;
 	const placed = (boundary: number, removedErrorCount: number, unverified?: "extension-messages" | "lost-history"): ProjectionRecovery => {
 		const suffix = rawMessages.slice(boundary);

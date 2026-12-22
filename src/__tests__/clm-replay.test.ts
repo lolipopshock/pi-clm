@@ -7,6 +7,7 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { contentKey, replay } from "../../docs/examples/clm_replay.ts";
+import { LIVE_CONTEXT_NOTICES } from "../notice-anchors.ts";
 import { createProjectionCheckpoint } from "../projection.ts";
 import { STATS_ENTRY, StatsRecorder, type RequestStatsEntry } from "../stats.ts";
 import type { LiveContextMessage } from "../types.ts";
@@ -189,5 +190,54 @@ describe("recorded and rebuilt reused prefix agree", { skip: spawnSync("python3"
 		assert.equal(fromReplay.prefixMatch.source, "replay");
 		assert.deepEqual(fromRecords.steps.prefixReusedTokens, fromReplay.steps.prefixReusedTokens);
 		assert.equal(fromRecords.cost.flopsPrefixMatch, fromReplay.cost.flopsPrefixMatch);
+	});
+
+	test("replays anchored live-context-notices on the emitting request and subsequent turns, and retires them on next revision", () => {
+		const u1: LiveContextMessage = { role: "user", content: "check budget", timestamp: 1 };
+		const r1Reply = reply("", usage(1000, 0, 20), "stop", 10, "working");
+		const u2: LiveContextMessage = { role: "user", content: "continue", timestamp: 11 };
+		const r2Reply = reply("", usage(1200, 0, 20), "stop", 20, "done");
+		const u3: LiveContextMessage = { role: "user", content: "after reset", timestamp: 21 };
+		const r3Reply = reply("", usage(500, 0, 20), "stop", 30, "fresh");
+		const run = session([
+			message(u1),
+			{
+				type: "custom",
+				customType: LIVE_CONTEXT_NOTICES,
+				data: { version: 1, revision: 0, replyAt: 10, notices: [{ content: "[CLM BUDGET] 50%", timestamp: 9, kind: "budget" }] },
+			},
+			message(r1Reply),
+			message(u2),
+			message(r2Reply),
+			{
+				type: "custom",
+				customType: "live-context-state",
+				data: { version: 1, enabled: true, revision: 1, lastOutcome: { kind: "reset", message: "reset", at: "t1" } },
+			},
+			message(u3),
+			message(r3Reply),
+		]);
+		const rebuilt = replay(run, { headerTokens: 100 }).filter((line) => line.kind === "request");
+		assert.equal(rebuilt.length, 3);
+		// Turn 1 includes its own trailing anchored notice so reusedUnits on turn 2 matches StatsRecorder.
+		assert.deepEqual(rebuilt[0]!.messages, [
+			contentKey(u1 as never),
+			contentKey({ role: "user", content: "[CLM BUDGET] 50%" }),
+		]);
+		assert.deepEqual(rebuilt[1]!.messages, [
+			contentKey(u1 as never),
+			contentKey({ role: "user", content: "[CLM BUDGET] 50%" }),
+			contentKey(r1Reply as never),
+			contentKey(u2 as never),
+		]);
+		assert.equal(rebuilt[1]!.reusedUnits, 3, "header + u1 + anchored notice are all reused");
+		// After revision advances to 1, revision-0 anchored notice is retired.
+		assert.deepEqual(rebuilt[2]!.messages, [
+			contentKey(u1 as never),
+			contentKey(r1Reply as never),
+			contentKey(u2 as never),
+			contentKey(r2Reply as never),
+			contentKey(u3 as never),
+		]);
 	});
 });

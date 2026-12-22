@@ -32,7 +32,7 @@ Revision checkpoint — persisted as a Pi custom entry on the active branch
   not a final-wire snapshot.
 - **Mirror** is a text rendering of the effective context. Editing it is the only way the
   model changes its context. It is not byte-for-byte the provider input: the system prompt,
-  extension-managed annotation notes and the one-call notices are added outside it.
+  extension-managed annotation notes and anchored notices are added outside it.
 - **Revision checkpoint** records an accepted edit: which raw prefix it replaces (by
   count and SHA-256 digest), the resulting messages, size estimates, and a per-message edit
   trace.
@@ -42,12 +42,13 @@ Revision checkpoint — persisted as a Pi custom entry on the active branch
 ```text
 before_agent_start   contribute the editing protocol + mirror path as a prompt section
                     (legacy Pi: append to the returned system prompt)
-context(raw)         1. validate the active checkpoint against the raw prefix
+context_with_system  (Pi >= 0.87.0; legacy Pi < 0.87.0 uses `context(raw)` directly)
+                     1. validate the active checkpoint against the non-system raw prefix
                      2. effective = checkpoint.messages ++ raw suffix
                      3. drop messages Pi excludes from the request
                      4. render effective → mirror file (atomic write)
                      5. append notices: last edit outcome, budget reminder
-                     6. return effective to Pi
+                     6. weave projected conversation back with mid-conversation system deltas
 provider request     the model sees the effective context
 assistant turn       the model may rewrite the mirror with bash/python/edit/write
 turn_end             1. read the mirror; unchanged → nothing to do
@@ -157,11 +158,36 @@ annotations are `live-context-annotation` entries.
 
 A checkpoint anchors to the digest of the messages this extension receives, so a context
 extension loaded *before* pi-clm whose transform varies between calls invalidates it.
-Load pi-clm before such varying `context` transforms. Even a changing injected timestamp
-can invalidate the prefix; strict digest validation is deliberately retained. Two
-consecutive invalidations raise a user-facing warning. Native prompt sections avoid
-pi-clm's whole-prompt override, but do not make arbitrary conversation transforms
-order-independent.
+Load pi-clm before such varying `context` transforms. On Pi >= 0.87.0 pi-clm transforms
+in `context_with_system` to keep mid-conversation `role: "system"` deltas intact for prompt
+caching, while using a read-only `context` observer at its own load-order position so
+trailing ephemeral messages appended by later `context` extensions stay outside the
+checkpoint prefix. If a later legacy `context` extension rewrites, trims (including in-place mutation),
+redacts, prepends, or inserts non-tail messages (which causes Pi's `restoreSystemMessages()`
+to collapse system deltas before `context_with_system` runs anyway), pi-clm switches to
+Phase 1 (`context`) for all subsequent turns in the process (deep-cloning its Phase 1 return
+so in-place mutations cannot corrupt internal baselines). On the single transition turn,
+pi-clm preserves the later extension's redactions/trims (mapping same-length rewrites onto
+projected messages when a checkpoint is active, and keeping the later extension's output
+whenever no projection applies or deletions cannot be aligned) while applying active
+checkpoints immediately for pure prepends/insertions and aligned rewrites. Note that once
+pi-clm runs ahead of a later redaction extension, edited messages are lowered to `custom`
+notes (and newly authored sourceless notes on a restart's single transition turn are not
+seen by a later extension), so security/redaction extensions should load *before* pi-clm
+(and scan all message roles if loaded after). Even a changing injected timestamp from an
+*earlier* extension can invalidate the prefix; strict digest validation is deliberately
+retained. Two consecutive invalidations raise a user-facing warning. Native prompt
+sections avoid pi-clm's whole-prompt override, but do not make arbitrary conversation
+transforms order-independent.
+
+On Pi >= 0.86.0 with CacheWarmer enabled, `before_provider_request` exposes only the wire
+payload (without a warm/request-id flag) and later `cache_warming_decision` handlers can
+override `stop` to `warm`. pi-clm records the most recent real request's prompt fingerprint
+when `cache_warming_decision` fires and fails safe in `before_provider_request` (and
+`StatsRecorder`) by leaving matching minimum-output-cap replays untouched. Because Pi does
+not tag warming requests explicitly, an identical-prompt real retry that also arrives with
+a provider's minimum warming output cap after `cache_warming_decision` shares the same wire
+shape and will conservatively skip the lift.
 
 Before the first context-hook snapshot after resume, panels and compaction estimates use
 Pi's canonical `buildSessionContext` projection, not a flat list of JSONL messages. Pi-owned
@@ -176,9 +202,13 @@ later structured/append contributions did not. Those extensions need their own a
 prompt-section changes; moving only pi-clm cannot repair an earlier forced snapshot.
 
 Continuity-prefix stability (#1) is separate from both prompt composition and checkpoint
-invalidation. In CLM mode the managed continuity message leads the conversation, so an
-unchanged annotation keeps the start of the request stable as turns arrive; a changed
-annotation still changes it. Native-section support does not change that ordering.
+invalidation. In CLM mode the managed continuity message leads the conversation (right after
+the leading system message) and is frozen at the active context-replacement boundary (the
+active CLM checkpoint's original revision, or the newest native Pi compaction when no
+checkpoint is active). Creating or resolving annotations mid-conversation does not prepend
+or rewrite the leading block until the next edit or compaction, keeping the cached prefix
+byte-identical; off-context pins created by entry ID deliver their bounded exact source in
+the tool result. Native-section support does not change that ordering.
 
 Pi's live conversation and the history it rebuilds on resume differ in known ways. Pi drops
 a failed response from the live conversation when it retries it, also when a new prompt
@@ -272,13 +302,14 @@ as too long (it then compacts and retries once), and `manual` for `/compact`. In
   the manual `/compact`, which aborts the running agent and uses the same preparation step.
   Only a reserve larger than one turn adds (Pi's `compaction.reserveTokens`, see
   configuration.md) prevents that case.
-- A real `threshold` is cancelled, and from then on the `context` hook adds the
-  `/clm-compact` prompt to every request as a notice (with that request's size) until an
-  edit is accepted. Mid-run Pi checks just before the next model call, so that very request
-  carries it; after a run's last answer, the next user prompt's request does. It is not
-  sent as a message: a queued follow-up waited for the end of the run, arrived after the
-  final answer with a stale size, and piled up when Pi compacted meanwhile (found in an
-  end-to-end run against a mock vLLM).
+- A real `threshold` is cancelled, and from then on the `context` hook appends the
+  `/clm-compact` prompt as a notice (anchored once a real reply lands so consecutive turns
+  do not stack duplicates or break the prefix, and re-prompted once per patience window or
+  after a resume/fork until an edit is accepted). Mid-run Pi checks just before the next
+  model call, so that very request carries it; after a run's last answer, the next user
+  prompt's request does. It is not sent as a message: a queued follow-up waited for the end
+  of the run, arrived after the final answer with a stale size, and piled up when Pi
+  compacted meanwhile (found in an end-to-end run against a mock vLLM).
 - If the compaction turn would not fit (Pi's size + the prompt + 4096 tokens of reply room
   over the window), the model cannot do it: Pi's compaction runs at once.
 - While the prompt is pending, later `threshold` events are cancelled until an edit is
@@ -447,9 +478,14 @@ appears once per machine; `/clm about` puts it back in the header for the curren
 
 ## 9. Storage and safety
 
-- Mirror path: `${os.tmpdir()}/pi-live-context-<session>-<random>/LIVE_CONTEXT.md`;
-  directory `0700`, file `0600`, atomic temp-file-plus-rename writes; removed on
-  `session_shutdown`; stale directories older than seven days are swept at start.
+- Mirror path: `<agent dir>/pi-clm/mirrors/pi-live-context-<session>-<hash>/LIVE_CONTEXT.md`
+  (deterministic per session so resumes keep the system prompt byte-identical, falling back
+  to a unique random directory when another live process or worker thread holds the atomic
+  lock, and to `os.tmpdir()` when `<agent dir>` is read-only; PID liveness checks assume a
+  shared PID namespace when multiple containers share one agent directory); directory `0700`,
+  file `0600`, atomic temp-file-plus-rename writes; removed on `session_shutdown` after
+  owner-token verification; stale directories older than seven days (including legacy
+  `os.tmpdir()` mirrors) are swept at start.
 - The mirror contains conversation data and should be treated as sensitive local data.
 - Model-editable working memory is a prompt-injection surface: text that reaches the
   context can induce the model to rewrite its own constraints. pi-clm keeps the real system
@@ -538,7 +574,15 @@ panel works on resume without extra persistence.
   edit.
 - Editing the body of a tool result turns its paired assistant message into text; the
   structured tool call is not kept.
-- Accept and reject notices are shown to the model for one request only.
+- Notices injected at the tail of a request (edit outcomes, budget reminders, continuity
+  size warnings, pin restorations, and automatic compaction prompts) are anchored to the
+  assistant reply that follows them (`live-context-notices` session entries) and woven back
+  immediately before that reply on subsequent requests (including after `/resume` or
+  `/tree`) until the next accepted edit, reset, or native compaction advances the revision.
+  This keeps request prefixes append-only for provider KV caches, Codex WebSocket
+  `previous_response_id` delta continuation, and encrypted reasoning verification; as with
+  the frozen continuity header, resolving a pin does not strip an already-anchored pin
+  restoration notice until the next edit or compaction.
 - Pi's `/compact` summarizes the raw transcript and resets the projection, and the branch
   summarizer reads the raw branch (§6).
 - Tool backends on another machine or in a container cannot see the mirror (§9).

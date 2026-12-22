@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 
 import { canonicalMessage, digestMessages, renderMessage } from "./context-document.ts";
+import { isExcludedBashMessage } from "./policy.ts";
 import type { LiveContextMessage } from "./types.ts";
 
 export const LIVE_CONTEXT_ANNOTATION = "live-context-annotation";
@@ -247,6 +248,9 @@ export function validateAnnotationSource(
 ): LiveContextMessage {
 	const message = messageFromSessionEntry(entry);
 	if (!message) throw new Error(`Source entry ${annotation.source.entryId} is unavailable.`);
+	if (isExcludedBashMessage(message)) {
+		throw new Error(`Source entry ${annotation.source.entryId} is excluded from model context.`);
+	}
 	if (sourceContentHash(message) !== annotation.source.contentHash) {
 		throw new Error(`Source entry ${annotation.source.entryId} failed its content-hash check.`);
 	}
@@ -256,6 +260,23 @@ export function validateAnnotationSource(
 function compactLine(value: string, maxLength: number): string {
 	const oneLine = value.replace(/\s+/g, " ").trim();
 	return oneLine.length <= maxLength ? oneLine : `${oneLine.slice(0, Math.max(0, maxLength - 1))}…`;
+}
+
+/**
+ * True when any `toolResult` in `messages` currently contains the exact `<live-context-pinned-source>`
+ * block for `renderedSource` (checking rendered content rather than `details`, because Pi native
+ * `context_edit` can replace tool result text while preserving `details`).
+ */
+export function hasInlinePinnedSource(
+	messages: readonly LiveContextMessage[],
+	renderedSource: string,
+): boolean {
+	const exactBlock = `<live-context-pinned-source>\n${renderedSource}\n</live-context-pinned-source>`;
+	for (const message of messages) {
+		if (message.role !== "toolResult" || message.toolName !== "live_context_annotate") continue;
+		if (renderMessage(message).includes(exactBlock)) return true;
+	}
+	return false;
 }
 
 export function formatContinuityMessage(options: {
@@ -282,13 +303,17 @@ export function formatContinuityMessage(options: {
 		const entry = findEntryById(options.entries, annotation.source.entryId);
 		try {
 			const source = validateAnnotationSource(annotation, entry);
-			if (effectiveHashes.has(annotation.source.contentHash)) {
+			const renderedSource = renderMessage(source);
+			if (
+				effectiveHashes.has(annotation.source.contentHash) ||
+				hasInlinePinnedSource(options.effectiveMessages, renderedSource)
+			) {
 				sections.push("  Exact pinned source is already present in the projected conversation.");
 			} else {
 				sections.push(
 					`  Exact pinned source (${annotation.source.role}):`,
 					"  <live-context-pinned-source>",
-					renderMessage(source),
+					renderedSource,
 					"  </live-context-pinned-source>",
 				);
 			}

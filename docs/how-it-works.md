@@ -74,8 +74,14 @@ only, nothing is sent to the model or shown in the panel. See
 
 ## Safety
 
-The mirror holds conversation data (`0700`/`0600`, under the OS temp dir, removed at
-shutdown). Model-editable memory is a prompt-injection surface: injected text can induce
+The mirror holds conversation data (`0700`/`0600`, under `<agent dir>/pi-clm/mirrors/`,
+deterministic per session with `os.tmpdir()` fallback if read-only, and removed at
+shutdown). In CLM mode, extension-managed continuity headers freeze at the active edit or
+compaction boundary so creating or resolving annotations mid-conversation does not bust
+prompt caches; off-context pins created by entry ID deliver their exact source in the tool
+result (exempt from observation capping) and any pin whose source is later removed
+out-of-band is restored via a trailing notice. Model-editable memory is a prompt-injection
+surface: injected text can induce
 the model to rewrite its own constraints. pi-clm keeps the real system prompt out of the
 mirror and lowers authored roles to plain text, but it cannot stop a model from dropping
 context it should have kept. Remote tool backends cannot see the local mirror.

@@ -88,8 +88,82 @@ function unitKey(value: unknown): { key: string; size: number } {
 	return { key: createHash("sha256").update(text).digest("hex").slice(0, 24), size: Math.max(1, text.length) };
 }
 
-const HEADER_FIELDS = ["system", "instructions", "systemInstruction", "tools", "tool_config", "toolConfig"] as const;
+const HEADER_FIELDS = [
+	"system",
+	"instructions",
+	"systemInstruction",
+	"system_instruction",
+	"tools",
+	"tool_config",
+	"toolConfig",
+] as const;
 const MESSAGE_FIELDS = ["messages", "input", "contents"] as const;
+const OUTPUT_CAP_FIELDS = new Set(["max_tokens", "max_completion_tokens", "max_output_tokens", "maxTokens"]);
+const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS = 16;
+
+const WARM_CAP_CONTAINERS: readonly [string, readonly string[]][] = [
+	["options", ["maxTokens"]],
+	["inferenceConfig", ["maxTokens"]],
+	["generationConfig", ["maxOutputTokens", "max_output_tokens"]],
+	["generation_config", ["max_output_tokens", "maxOutputTokens"]],
+	["config", ["maxOutputTokens"]],
+];
+
+/**
+ * True when a provider request payload carries a CacheWarmer minimum output cap across Pi's
+ * provider adapters (`maxTokens: 1`, which OpenAI / Azure Responses normalize to `16`).
+ */
+export function hasWarmOutputCap(payload: unknown): boolean {
+	if (!payload || typeof payload !== "object") return false;
+	const record = payload as Record<string, unknown>;
+	if (
+		record.max_tokens === 1 ||
+		record.max_completion_tokens === 1 ||
+		record.maxTokens === 1 ||
+		record.max_output_tokens === 1 ||
+		record.max_output_tokens === OPENAI_RESPONSES_MIN_OUTPUT_TOKENS
+	) {
+		return true;
+	}
+	return WARM_CAP_CONTAINERS.some(([containerKey, fieldKeys]) => {
+		const nested = record[containerKey];
+		if (!nested || typeof nested !== "object") return false;
+		const nestedRecord = nested as Record<string, unknown>;
+		return fieldKeys.some((fieldKey) => nestedRecord[fieldKey] === 1);
+	});
+}
+
+/**
+ * Stable fingerprint of a provider request's prompt content (system, tools, messages),
+ * ignoring output-token caps so a CacheWarmer 1-token replay matches the exact real request
+ * it is warming while never colliding with a newer turn's prompt.
+ */
+export function promptFingerprint(payload: unknown): string {
+	if (!payload || typeof payload !== "object") return promptUnits(payload).keys.join("\0");
+	const record = payload as Record<string, unknown>;
+	if (record.context && typeof record.context === "object" && !Array.isArray(record.context)) {
+		const ctx = record.context as Record<string, unknown>;
+		const ctxUnits = promptUnits(ctx).keys;
+		const sys = typeof ctx.systemPrompt === "string"
+			? createHash("sha256").update(ctx.systemPrompt).digest("hex").slice(0, 24)
+			: "";
+		return `ctx:${sys}\0${ctxUnits.join("\0")}`;
+	}
+	if (MESSAGE_FIELDS.some((field) => Array.isArray(record[field]))) {
+		return promptUnits(record).keys.join("\0");
+	}
+	const stripped: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(record)) {
+		if (OUTPUT_CAP_FIELDS.has(key)) continue;
+		if (key === "options" && value && typeof value === "object" && !Array.isArray(value)) {
+			const { maxTokens: _ignored, ...rest } = value as Record<string, unknown>;
+			stripped[key] = rest;
+		} else {
+			stripped[key] = value;
+		}
+	}
+	return promptUnits(stripped).keys.join("\0");
+}
 
 /**
  * Prompt units of a provider payload, in prompt order: one unit for everything rendered

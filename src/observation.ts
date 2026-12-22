@@ -70,6 +70,14 @@ export function truncationMarker(shown: number, total: number): string {
 /** Cap one tool result. Returns the same object when nothing changes. */
 export function capToolResult(message: LiveContextMessage, policy: ObservationCapPolicy): LiveContextMessage {
 	if (policy.maxCharacters === undefined || message.role !== "toolResult") return message;
+	// Bounded exact pin payloads delivered through live_context_annotate (capped by MAX_PIN_SOURCE_TOKENS)
+	// must survive observation capping so an off-context pin reaches the model intact.
+	if (
+		message.toolName === "live_context_annotate" &&
+		(message.details as { pinnedSourceIncluded?: unknown } | undefined)?.pinnedSourceIncluded === true
+	) {
+		return message;
+	}
 	const content = message.content;
 	const parts: unknown[] = Array.isArray(content) ? content : typeof content === "string" ? [{ type: "text", text: content }] : [];
 	const total = parts.reduce<number>((sum, part) => sum + (isTextPart(part) ? part.text.length : 0), 0);
