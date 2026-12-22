@@ -74,7 +74,8 @@ only, nothing is sent to the model or shown in the panel. See
 
 ## Safety
 
-The mirror holds conversation data (`0700`/`0600`, under the OS temp dir, removed at
+The mirror holds conversation data (`0700`/`0600`, under `<agent dir>/pi-clm/mirrors/`,
+deterministic per session with `os.tmpdir()` fallback if read-only, and removed at
 shutdown). Model-editable memory is a prompt-injection surface: injected text can induce
 the model to rewrite its own constraints. pi-clm keeps the real system prompt out of the
 mirror and lowers authored roles to plain text, but it cannot stop a model from dropping

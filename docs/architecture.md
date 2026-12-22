@@ -456,9 +456,14 @@ appears once per machine; `/clm about` puts it back in the header for the curren
 
 ## 9. Storage and safety
 
-- Mirror path: `${os.tmpdir()}/pi-live-context-<session>-<random>/LIVE_CONTEXT.md`;
-  directory `0700`, file `0600`, atomic temp-file-plus-rename writes; removed on
-  `session_shutdown`; stale directories older than seven days are swept at start.
+- Mirror path: `<agent dir>/pi-clm/mirrors/pi-live-context-<session>-<hash>/LIVE_CONTEXT.md`
+  (deterministic per session so resumes keep the system prompt byte-identical, falling back
+  to a unique random directory when another live process or worker thread holds the atomic
+  lock, and to `os.tmpdir()` when `<agent dir>` is read-only; PID liveness checks assume a
+  shared PID namespace when multiple containers share one agent directory); directory `0700`,
+  file `0600`, atomic temp-file-plus-rename writes; removed on `session_shutdown` after
+  owner-token verification; stale directories older than seven days (including legacy
+  `os.tmpdir()` mirrors) are swept at start.
 - The mirror contains conversation data and should be treated as sensitive local data.
 - Model-editable working memory is a prompt-injection surface: text that reaches the
   context can induce the model to rewrite its own constraints. pi-clm keeps the real system

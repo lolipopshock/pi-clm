@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -764,8 +765,22 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	async function replaceStore(ctx: ExtensionContext): Promise<void> {
 		await store?.cleanup().catch(() => undefined);
 		store = undefined;
+		const sessionId = ctx.sessionManager.getSessionId();
 		try {
-			store = await MirrorStore.create(ctx.sessionManager.getSessionId());
+			const mirrorParent = join(getAgentDir(), "pi-clm", "mirrors");
+			try {
+				store = await MirrorStore.create(sessionId, mirrorParent, undefined, {
+					legacyParentDirectories: [tmpdir()],
+				});
+			} catch (primaryError) {
+				const code = (primaryError as NodeJS.ErrnoException).code;
+				if (code === "EACCES" || code === "EROFS" || code === "EPERM") {
+					// Read-only agent directory: fall back to the OS temp directory so mirroring still works.
+					store = await MirrorStore.create(sessionId, tmpdir());
+				} else {
+					throw primaryError;
+				}
+			}
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			pendingNotice = `[LIVE CONTEXT] Could not initialize the private mirror: ${message}`;
