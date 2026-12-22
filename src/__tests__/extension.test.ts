@@ -1710,6 +1710,7 @@ describe("pi-clm entry point", () => {
 				const summarized = JSON.stringify(calls[0].messagesToSummarize);
 				assert.ok(summarized.length < 5_000, `${reason}: the summary request carries the edited view (${summarized.length} chars), not 800k of raw history`);
 				assert.match(summarized, /a: 120 lines/);
+				assert.doesNotMatch(summarized, /c: 12 lines/, `${reason}: kept suffix starting at m6 must not also be summarized`);
 				assert.equal(calls[0].previousSummary, undefined);
 				assert.equal(callOptions[0].customInstructions, reason === "manual" ? "focus on the parser" : undefined, "a /compact argument is passed on");
 				// Kept from the first message after the edit's source (m6), never inside it; the size
@@ -2647,5 +2648,97 @@ describe("restored native snapshots", () => {
 			assert.equal(harness.branch.filter((entry) => entry.customType === LIVE_CONTEXT_STATE).length, 1,
 				"viewing a restored snapshot must not reset or rewrite the saved checkpoint");
 		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+});
+
+describe("CLM edited-view compaction", () => {
+	test("compactEditedView never duplicates suffix messages when cut falls mid-suffix or summarizes everything", async () => {
+		const u0: LiveContextMessage = { role: "user", content: "Start task " + "x".repeat(400), timestamp: 1 };
+		const a0: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "Old reply " + "y".repeat(400) }], stopReason: "stop", timestamp: 2 };
+		const suf1: LiveContextMessage = { role: "user", content: "SUFFIX_MID_UNIQUE_1 " + "m".repeat(4000), timestamp: 3 };
+		const suf2: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "SUFFIX_MID_REPLY_2" }], stopReason: "stop", timestamp: 4 };
+		const suf3: LiveContextMessage = { role: "user", content: "SUFFIX_KEPT_UNIQUE_3 " + "k".repeat(4000), timestamp: 5 };
+		const suf4: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "SUFFIX_KEPT_REPLY_4" }], stopReason: "stop", timestamp: 6 };
+		const all = [u0, a0, suf1, suf2, suf3, suf4];
+
+		const runCase = async (keepRecentTokens: number, messages: LiveContextMessage[] = all) => {
+			const calls: any[] = [];
+			const harness = createHarness(
+				messages.map((message, index) => ({ type: "message", id: `m${index + 1}`, parentId: index ? `m${index}` : null, message })),
+			);
+			harness.ctx.sessionManager.getLeafId = () => harness.branch.at(-1)?.id ?? null;
+			harness.ctx.mode = "rpc";
+			harness.ctx.model = { contextWindow: 65_536 };
+			harness.ctx.getSystemPrompt = () => "";
+			liveContextExtension(harness.pi, {
+				editingMode: "clm",
+				piCompactionSettings: PI_COMPACTION,
+				summarizeCompaction: async (preparation: any) => {
+					calls.push(preparation);
+					return {
+						summary: "compacted", firstKeptEntryId: "ignored", tokensBefore: 0, details: {},
+						usage: { input: 200, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 220, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					};
+				},
+			});
+			await emit(harness, "session_start", { reason: "startup" });
+			try {
+				const prompt = (await emit(harness, "before_agent_start", { systemPrompt: "base" }))[0].systemPrompt;
+				const path = prompt.match(/mirrored at `([^`]+)`/)[1];
+				await emit(harness, "context", { messages: [u0, a0] });
+				await writeFile(path, (await readFile(path, "utf8")).replace("Old reply " + "y".repeat(400), "PREFIX_COMPACTED"));
+				await emit(harness, "turn_end", {});
+				await emit(harness, "context", { messages });
+				const result = (await emit(harness, "session_before_compact", {
+					type: "session_before_compact", reason: "manual", willRetry: false,
+					preparation: {
+						firstKeptEntryId: "m2", messagesToSummarize: [u0, a0], turnPrefixMessages: [], isSplitTurn: false,
+						tokensBefore: 10_000, fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+						settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens },
+					},
+					branchEntries: [...harness.branch], signal: new AbortController().signal,
+				}))[0];
+				return { calls, result };
+			} finally {
+				await emit(harness, "session_shutdown", {});
+			}
+		};
+
+		// Mid-suffix cut: keep suf3+suf4 (~1000 tokens > 500 keepRecentTokens), summarize prefix + suf1+suf2 once each.
+		const mid = await runCase(500);
+		assert.equal(mid.calls.length, 1);
+		const midSerialized = JSON.stringify(mid.calls[0].messagesToSummarize);
+		assert.equal(midSerialized.match(/SUFFIX_MID_UNIQUE_1/g)?.length, 1, "pre-cut suffix summarized exactly once");
+		assert.equal(midSerialized.match(/SUFFIX_KEPT_UNIQUE_3/g)?.length ?? 0, 0, "kept suffix excluded from summary");
+		assert.equal(mid.result.compaction.firstKeptEntryId, "m5");
+		assert.ok(mid.result.compaction.tokensBefore < 3_000, "tokensBefore counts suffix once, not twice");
+
+		// keepRecentTokens=0 keeps only the final cut point (suf4) and summarizes earlier suffix messages once.
+		const lastOnly = await runCase(0);
+		assert.equal(lastOnly.calls.length, 1);
+		const lastSerialized = JSON.stringify(lastOnly.calls[0].messagesToSummarize);
+		assert.equal(lastSerialized.match(/SUFFIX_MID_UNIQUE_1/g)?.length, 1);
+		assert.equal(lastSerialized.match(/SUFFIX_MID_REPLY_2/g)?.length, 1);
+		assert.equal(lastSerialized.match(/SUFFIX_KEPT_UNIQUE_3/g)?.length, 1);
+		assert.equal(lastOnly.result.compaction.firstKeptEntryId, "m6");
+
+		// True zero-kept (keptInSuffix === -1): only a toolResult follows the edit, so nothing in suffix is a valid cut point
+		// and the entire suffix is summarized exactly once.
+		const trailingTool: LiveContextMessage = {
+			role: "toolResult", toolCallId: "tr-zero", toolName: "bash",
+			content: [{ type: "text", text: "ZERO_KEPT_TOOL_UNIQUE" }], isError: false, timestamp: 7,
+		};
+		const zeroKept = await runCase(500, [u0, a0, trailingTool]);
+		assert.equal(zeroKept.calls.length, 1);
+		assert.equal(
+			JSON.stringify(zeroKept.calls[0].messagesToSummarize).match(/ZERO_KEPT_TOOL_UNIQUE/g)?.length,
+			1,
+			"zero-kept suffix toolResult is summarized exactly once",
+		);
+		assert.equal(
+			["m1", "m2", "m3"].includes(zeroKept.result.compaction.firstKeptEntryId),
+			false,
+			"zero-kept branch never keeps the trailing toolResult or any earlier message",
+		);
 	});
 });
