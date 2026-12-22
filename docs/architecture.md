@@ -163,6 +163,15 @@ consecutive invalidations raise a user-facing warning. Native prompt sections av
 pi-clm's whole-prompt override, but do not make arbitrary conversation transforms
 order-independent.
 
+On Pi >= 0.86.0 with CacheWarmer enabled, `before_provider_request` exposes only the wire
+payload (without a warm/request-id flag) and later `cache_warming_decision` handlers can
+override `stop` to `warm`. pi-clm records the most recent real request's prompt fingerprint
+when `cache_warming_decision` fires and fails safe in `before_provider_request` (and
+`StatsRecorder`) by leaving matching minimum-output-cap replays untouched. Because Pi does
+not tag warming requests explicitly, an identical-prompt real retry that also arrives with
+a provider's minimum warming output cap after `cache_warming_decision` shares the same wire
+shape and will conservatively skip the lift.
+
 Before the first context-hook snapshot after resume, panels and compaction estimates use
 Pi's canonical `buildSessionContext` projection, not a flat list of JSONL messages. Pi-owned
 `system` messages are excluded from that fallback to match the context-hook message space;

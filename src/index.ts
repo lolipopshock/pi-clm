@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { StringEnum } from "@earendil-works/pi-ai";
+import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import {
 	buildSessionContext,
 	calculateContextTokens,
@@ -57,7 +58,8 @@ import {
 	type BudgetPolicyConfig,
 	type BudgetReading,
 } from "./budget.ts";
-import { StatsRecorder, STATS_ENTRY, type ResponseUsage } from "./stats.ts";
+import { hasWarmOutputCap, promptFingerprint, StatsRecorder, STATS_ENTRY, type ResponseUsage } from "./stats.ts";
+import { supportsCacheWarming } from "./system-context.ts";
 import { classifyMirrorToolCall } from "./mirror-guard.ts";
 import { capObservations, resolveObservationCap, type ObservationCapPolicy } from "./observation.ts";
 import { PressureTracker, selectContextVisibleMessages } from "./policy.ts";
@@ -304,6 +306,9 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	const pressure = new PressureTracker();
 	const continuitySize = new ContinuitySizeTracker();
 	const recorder = options.stats === true ? new StatsRecorder() : undefined;
+	/** Fingerprint of the most recent non-warming request's prompt, used to tag CacheWarmer replays. */
+	let lastRealPromptKey: string | undefined;
+	const warmCandidatePromptKeys = new Set<string>();
 	let budgetPolicy = resolveBudgetPolicy(options.budget);
 	let observationCap = resolveObservationCap(options.observationCap);
 	const calibrator = new EstimateCalibrator({ initial: options.estimateFactor });
@@ -783,6 +788,8 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		turnBaseline = undefined;
 		currentContextView = undefined;
 		observedUsage = undefined;
+		lastRealPromptKey = undefined;
+		warmCandidatePromptKeys.clear();
 		awaitObservationForRevision = undefined;
 		invalidationStreak = 0;
 		compositionWarned = false;
@@ -1991,6 +1998,36 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		mirrorMutationSeen = true;
 	});
 
+	const piVersion = (piCodingAgent as { VERSION?: unknown }).VERSION;
+	const useCacheWarmingGuard = supportsCacheWarming(piVersion);
+
+	function recordWarmCandidate(promptKey: string | undefined): void {
+		if (!promptKey) return;
+		warmCandidatePromptKeys.delete(promptKey);
+		warmCandidatePromptKeys.add(promptKey);
+		while (warmCandidatePromptKeys.size > 8) {
+			const oldest = warmCandidatePromptKeys.values().next().value;
+			if (oldest === undefined) break;
+			warmCandidatePromptKeys.delete(oldest);
+		}
+	}
+
+	function isWarmReplayPayload(payload: unknown): boolean {
+		return warmCandidatePromptKeys.size > 0 && hasWarmOutputCap(payload) && warmCandidatePromptKeys.has(promptFingerprint(payload));
+	}
+
+	if (useCacheWarmingGuard) {
+		// Pi >= 0.86.0 runs CacheWarmer, replaying the most recent real request's exact prompt
+		// with a minimum output cap (1, or 16 on OpenAI/Azure Responses) after emitting
+		// `cache_warming_decision` (even when another extension overrides `stop` -> `warm`).
+		// Because Pi's `before_provider_request` payload does not carry a warm/request-id flag,
+		// tagging that prompt's fingerprint lets `before_provider_request` and `StatsRecorder`
+		// fail safe by leaving matching warm-capped replays untouched.
+		(pi.on as (event: string, handler: () => void) => void)("cache_warming_decision", () => {
+			recordWarmCandidate(lastRealPromptKey);
+		});
+	}
+
 	/**
 	 * Pi clamps the request's max output tokens to `window − estimate(raw agent state) − 4096`
 	 * (floor 1). That estimate is taken over the *raw* transcript, not the projection this
@@ -1999,9 +2036,15 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	 * from the calibrated effective estimate and lift the clamp when Pi set it lower.
 	 */
 	pi.on("before_provider_request", (event, ctx) => {
-		if (editingMode !== "clm" || !state.enabled) return undefined;
 		const payload = event.payload;
 		if (!payload || typeof payload !== "object") return undefined;
+		if (isWarmReplayPayload(payload)) return undefined;
+		// Track real prompts even while `/clm off` so toggling back on mid-session does not miss
+		// a warm replay of that request; skip hashing entirely when warming is unused.
+		if (useCacheWarmingGuard && (recorder || editingMode === "clm")) {
+			lastRealPromptKey = promptFingerprint(payload);
+		}
+		if (editingMode !== "clm" || !state.enabled) return undefined;
 		const window = ctx.model?.contextWindow;
 		const modelMax = ctx.model?.maxTokens;
 		if (!window || window <= 0 || !modelMax || modelMax <= 0 || !lastBudgetReading) return undefined;
@@ -2027,6 +2070,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 	// reused when its reply ends. Accounting only — these handlers never return a change.
 	if (recorder) {
 		pi.on("before_provider_request", (event) => {
+			if (isWarmReplayPayload(event.payload)) return undefined;
 			recorder.observeRequest(event.payload, Date.now());
 			return undefined;
 		});

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import { convertToLlm, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { LIVE_CONTEXT_ANNOTATION, sourceContentHash } from "../continuity.ts";
@@ -19,7 +20,11 @@ import {
 	PROJECTION_SHORTER_REASON,
 } from "../projection.ts";
 import { LIVE_CONTEXT_STATE } from "../state.ts";
+import { supportsCacheWarming } from "../system-context.ts";
 import type { LiveContextMessage } from "../types.ts";
+
+const PI_VERSION = (piCodingAgent as { VERSION?: unknown }).VERSION;
+const HAS_CACHE_WARMING = supportsCacheWarming(PI_VERSION);
 
 // The entry point reads `<agent dir>/pi-clm/settings.json`; keep the developer's own file out of these tests.
 const TEST_AGENT_DIR = await mkdtemp(join(tmpdir(), "pi-clm-test-agent-"));
@@ -2568,9 +2573,103 @@ describe("pi-clm entry point", () => {
 			// Non-numeric or absent fields → untouched.
 			assert.equal((await emit(harness, "before_provider_request", { payload: { temperature: 0 } }))[0], undefined);
 			assert.match(await clmSettingsText(harness), /max_tokens clamp lifted on 2 requests/);
+			if (HAS_CACHE_WARMING) {
+				// Cache-warming replays of the previous real prompt stay untouched across warm,
+				// overridden stop->warm, nested warm payloads, and overlapping new real turns.
+				const turn1Messages = [{ role: "user", content: "small effective context" }];
+				const turn2Messages = [...turn1Messages, { role: "user", content: "second turn" }];
+				assert.deepEqual(
+					(await emit(harness, "before_provider_request", { payload: { model: "m", max_tokens: 1, messages: turn1Messages } }))[0],
+					{ model: "m", max_tokens: 4096, messages: turn1Messages },
+				);
+				await emit(harness, "cache_warming_decision", { type: "cache_warming_decision", action: "warm" });
+				assert.equal((await emit(harness, "before_provider_request", { payload: { model: "m", max_tokens: 1, messages: turn1Messages } }))[0], undefined);
+				assert.equal((await emit(harness, "before_provider_request", { payload: { model: "m", max_tokens: 1, messages: turn1Messages } }))[0], undefined, "nested/second warm payload stays 1");
+				// Direction A: old warm decision firing `stop` AFTER turn 2's context still lets turn 2 lift to 4096!
+				await emit(harness, "context", { messages: [{ role: "user", content: "small effective context", timestamp: 1 }, { role: "user", content: "second turn", timestamp: 2 }] });
+				await emit(harness, "cache_warming_decision", { type: "cache_warming_decision", action: "stop" });
+				assert.deepEqual(
+					(await emit(harness, "before_provider_request", { payload: { model: "m", max_tokens: 1, messages: turn2Messages } }))[0],
+					{ model: "m", max_tokens: 4096, messages: turn2Messages },
+					"new turn lifts even if old warm fired stop after context",
+				);
+				// Direction B: overlapping old warm replay of turn 1 arriving AFTER turn 2's context STILL stays at 1!
+				assert.equal(
+					(await emit(harness, "before_provider_request", { payload: { model: "m", max_tokens: 1, messages: turn1Messages } }))[0],
+					undefined,
+					"overlapping older warm replay stays 1 even after newer context ran",
+				);
+				// OpenAI Responses normalizes warm maxTokens: 1 -> max_output_tokens: 16; warm replay must stay 16!
+				const responsesInput = [{ role: "user", content: "responses turn 1" }];
+				assert.deepEqual(
+					(await emit(harness, "before_provider_request", { payload: { model: "m", max_output_tokens: 16, input: responsesInput } }))[0],
+					{ model: "m", max_output_tokens: 4096, input: responsesInput },
+					"real Responses request clamped to 16 lifts to 4096",
+				);
+				await emit(harness, "cache_warming_decision", { type: "cache_warming_decision", action: "warm" });
+				assert.equal(
+					(await emit(harness, "before_provider_request", { payload: { model: "m", max_output_tokens: 16, input: responsesInput } }))[0],
+					undefined,
+					"OpenAI Responses warm replay normalized to max_output_tokens: 16 stays 16",
+				);
+				// Even if the same context runs again while an older warm is still in flight, the
+				// in-flight warm replay MUST NOT be amplified from 1 -> 4096.
+				const retryConv: LiveContextMessage[] = [{ role: "user", content: "overlap same context", timestamp: 99 }];
+				const retryMsgs = [{ role: "user", content: "overlap same context" }];
+				await emit(harness, "context", { messages: retryConv });
+				assert.deepEqual(
+					(await emit(harness, "before_provider_request", { payload: { model: "m", max_tokens: 1, messages: retryMsgs } }))[0],
+					{ model: "m", max_tokens: 4096, messages: retryMsgs },
+				);
+				await emit(harness, "cache_warming_decision", { type: "cache_warming_decision", action: "warm" });
+				await emit(harness, "context", { messages: retryConv });
+				assert.equal(
+					(await emit(harness, "before_provider_request", { payload: { model: "m", max_tokens: 1, messages: retryMsgs } }))[0],
+					undefined,
+					"in-flight warm replay arriving after same-context transform stays at 1 (never amplified to 4096)",
+				);
+			}
 			// Disabled → untouched.
 			await harness.commands.get("clm").handler("off", harness.ctx);
 			assert.equal((await emit(harness, "before_provider_request", { payload: { max_tokens: 1 } }))[0], undefined);
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
+	test("CLM stats: cache_warming_decision skips StatsRecorder even for overridden stop->warm and non-max_tokens payloads", { skip: !HAS_CACHE_WARMING }, async () => {
+		const harness = createHarness();
+		liveContextExtension(harness.pi, { editingMode: "clm", stats: true, budget: { contextBudget: 30_000 } });
+		harness.ctx.model = { contextWindow: 32_768, maxTokens: 4096 };
+		harness.ctx.getSystemPrompt = () => "";
+		await emit(harness, "session_start", { reason: "startup" });
+		try {
+			await emit(harness, "context", { messages: [{ role: "user", content: "hi", timestamp: 1 }] });
+			await emit(harness, "before_provider_request", { payload: { model: "m", max_tokens: 4096, messages: [{ role: "user", content: "hi" }] } });
+			await emit(harness, "message_end", { message: { role: "assistant", usage: { input: 100, cacheRead: 0, cacheWrite: 0 }, timestamp: 2 } });
+			// Simulate stop->warm override replaying request 1's exact prompt (both standard and pi-messages shapes).
+			await emit(harness, "cache_warming_decision", { type: "cache_warming_decision", action: "stop" });
+			await emit(harness, "before_provider_request", { payload: { model: "m", max_tokens: 1, messages: [{ role: "user", content: "hi" }] } });
+			// Also verify pi-messages shape (`context` + `options.maxTokens: 1`) and Google Interactions
+			// (`generation_config.max_output_tokens: 1`) do not pollute StatsRecorder.
+			await emit(harness, "before_provider_request", { payload: { model: "m", context: { systemPrompt: "s", messages: [{ role: "user", content: "pi-msg" }] }, options: { maxTokens: 4096 } } });
+			await emit(harness, "message_end", { message: { role: "assistant", usage: { input: 80, cacheRead: 0, cacheWrite: 0 }, timestamp: 2 } });
+			await emit(harness, "cache_warming_decision", { type: "cache_warming_decision", action: "stop" });
+			await emit(harness, "before_provider_request", { payload: { model: "m", context: { systemPrompt: "s", messages: [{ role: "user", content: "pi-msg" }] }, options: { maxTokens: 1 } } });
+			await emit(harness, "before_provider_request", { payload: { model: "g", system_instruction: "A", input: [{ role: "user", content: "g-int" }], generation_config: { max_output_tokens: 4096 } } });
+			await emit(harness, "message_end", { message: { role: "assistant", usage: { input: 90, cacheRead: 0, cacheWrite: 0 }, timestamp: 3 } });
+			await emit(harness, "cache_warming_decision", { type: "cache_warming_decision", action: "warm" });
+			await emit(harness, "before_provider_request", { payload: { model: "g", system_instruction: "A", input: [{ role: "user", content: "g-int" }], generation_config: { max_output_tokens: 1 } } });
+			// Changing system_instruction ("A" -> "B") produces a distinct prompt fingerprint, so it is a real request, not a warm replay.
+			await emit(harness, "before_provider_request", { payload: { model: "g", system_instruction: "B", input: [{ role: "user", content: "g-int" }], generation_config: { max_output_tokens: 1 } } });
+			await emit(harness, "message_end", { message: { role: "assistant", usage: { input: 95, cacheRead: 0, cacheWrite: 0 }, timestamp: 4 } });
+			// Next real request must still match request 1's prefix (`hi`) and NOT be polluted by warm replays.
+			await emit(harness, "context", { messages: [{ role: "user", content: "hi", timestamp: 1 }, { role: "user", content: "next", timestamp: 5 }] });
+			await emit(harness, "before_provider_request", { payload: { model: "m", max_tokens: 4096, messages: [{ role: "user", content: "hi" }, { role: "user", content: "next" }] } });
+			await emit(harness, "message_end", { message: { role: "assistant", usage: { input: 150, cacheRead: 0, cacheWrite: 0 }, timestamp: 6 } });
+			const statsEntries = harness.branch.filter((entry) => entry.customType === "pi-clm-stats").map((entry) => entry.data);
+			assert.equal(statsEntries.length, 5);
+			assert.equal(statsEntries[3].kind, "request", "Google Interactions with changed system_instruction recorded as real request");
+			assert.equal(statsEntries[4].reusedUnits, 1);
+			assert.equal(statsEntries[4].reusedTokens, 100);
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 });
