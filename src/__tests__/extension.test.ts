@@ -1067,14 +1067,61 @@ describe("pi-clm continuity placement", () => {
 			test(`${editingMode}: continuity ordering ${noStore ? "without" : "with"} a mirror preserves conversation and tool pairs`, async (t) => {
 				if (noStore) t.mock.method(MirrorStore, "create", async () => { throw new Error("mirror unavailable"); });
 				const source: LiveContextMessage = { role: "user", content: "Keep the parser follow-up", timestamp: 1 };
-				const harness = createHarness([{ type: "message", id: "m1", parentId: null, message: source }]);
+				const initialBranch: any[] = [{ type: "message", id: "m1", parentId: null, message: source }];
+				if (editingMode === "clm") {
+					// In CLM mode, continuity is frozen at a replacement boundary (checkpoint or compaction)
+					// rather than prepended mid-conversation before any compaction occurs.
+					initialBranch.push({
+						type: "custom",
+						id: "annot-1",
+						parentId: "m1",
+						timestamp: "2026-08-30T00:00:01.000Z",
+						customType: LIVE_CONTEXT_ANNOTATION,
+						data: {
+							version: 1,
+							id: "lc-000000000001",
+							source: {
+								sessionId: "extension-test-session",
+								entryId: "m1",
+								revision: 0,
+								contentHash: sourceContentHash(source),
+								role: "user",
+							},
+							title: "Parser follow-up",
+							reason: "Still open",
+							futureAction: "Verify the parser",
+							retention: "continuity",
+							createdAt: "2026-08-30T00:00:01.000Z",
+						},
+					});
+					const cp = createProjectionCheckpoint({
+						revision: 1,
+						sourceMessages: [source],
+						projectedMessages: [source],
+						beforeEstimate: 10,
+						afterEstimate: 10,
+						estimateUnit: "tokens",
+						createdAt: "2026-08-30T00:00:02.000Z",
+					});
+					initialBranch.push({
+						type: "custom",
+						id: "state-1",
+						parentId: "annot-1",
+						timestamp: "2026-08-30T00:00:02.000Z",
+						customType: LIVE_CONTEXT_STATE,
+						data: { version: 1, enabled: true, revision: 1, checkpoint: cp },
+					});
+				}
+				const harness = createHarness(initialBranch);
 				liveContextExtension(harness.pi, { editingMode });
 				await emit(harness, "session_start", { reason: "startup" });
 				try {
-					await harness.tools.get("live_context_annotate").execute("annotate", {
-						action: "create", source: "m1", title: "Parser follow-up", reason: "Still open",
-						futureAction: "Verify the parser", retention: "continuity",
-					}, undefined, undefined, harness.ctx);
+					if (editingMode === "conservative") {
+						await harness.tools.get("live_context_annotate").execute("annotate", {
+							action: "create", source: "m1", title: "Parser follow-up", reason: "Still open",
+							futureAction: "Verify the parser", retention: "continuity",
+						}, undefined, undefined, harness.ctx);
+					}
 					const first = (await emit(harness, "context", { messages: [source] }))[0].messages as LiveContextMessage[];
 					assert.equal(first.length, 2, "no transient notices in the continuation fixture");
 					const continuityIndex = editingMode === "clm" ? 0 : 1;
@@ -1121,7 +1168,7 @@ describe("pi-clm continuity placement", () => {
 		}
 	}
 
-	test("CLM: annotation replacement, resolution and branch restore update the leading snapshot", async () => {
+	test("CLM: annotations do not bust prefix before replacement; frozen at checkpoint and compaction boundaries", async () => {
 		const source: LiveContextMessage = { role: "user", content: "Source task", timestamp: 1 };
 		const harness = createHarness([{ type: "message", id: "m1", parentId: null, message: source }]);
 		harness.ctx.sessionManager.getLeafId = () => harness.branch.at(-1)?.id ?? null;
@@ -1129,44 +1176,78 @@ describe("pi-clm continuity placement", () => {
 		liveContextExtension(harness.pi, { editingMode: "clm" });
 		await emit(harness, "session_start", { reason: "startup" });
 		try {
+			const prompt = (await emit(harness, "before_agent_start", { systemPrompt: "base" }))[0].systemPrompt;
+			const mirrorPath = prompt.match(/mirrored at `([^`]+)`/)[1];
 			const annotate = harness.tools.get("live_context_annotate");
 			const created = await annotate.execute("create", {
 				action: "create", source: "m1", title: "Original obligation", reason: "Open task",
 				futureAction: "Finish it", retention: "continuity",
 			}, undefined, undefined, harness.ctx);
-			const originalBranch = [...harness.branch];
-			const initial = (await emit(harness, "context", { messages: [source] }))[0].messages;
-			assert.match(initial[0].content, /Original obligation/);
-			// Annotation updates are append-only snapshots with the same ID, not a new tool action.
-			harness.pi.appendEntry(LIVE_CONTEXT_ANNOTATION, { ...created.details.annotation, title: "Updated obligation", futureAction: "Verify it" });
-			await emit(harness, "session_tree", {});
-			await harness.commands.get("clm").handler("input", harness.ctx);
-			assert.match(harness.notifications.at(-1)!, /current input \(2 messages\):\n#1 custom/);
-			const updated = (await emit(harness, "context", { messages: [source] }))[0].messages;
-			assert.match(updated[0].content, /Updated obligation/);
-			assert.doesNotMatch(updated[0].content, /Original obligation/);
-			const stable = (await emit(harness, "context", { messages: [source] }))[0].messages;
-			assert.deepEqual(responsesInput(stable), responsesInput(updated.filter((m: LiveContextMessage) => m.customType !== "live-context-notice")));
-			await annotate.execute("resolve", { action: "resolve", id: created.details.annotation.id, resolution: "Done" }, undefined, undefined, harness.ctx);
-			const resolved = (await emit(harness, "context", { messages: [source] }))[0].messages;
-			assert.deepEqual(resolved, [source]);
+			// Before any checkpoint or compaction, creating an annotation injects nothing at head (0 prefix bust).
+			const beforeEdit = (await emit(harness, "context", { messages: [source] }))[0].messages as LiveContextMessage[];
+			assert.equal(
+				beforeEdit.some((message) => message.customType === "live-context-continuity"),
+				false,
+				"no head continuity injection before a replacement boundary",
+			);
 
-			const resumed = createHarness([...harness.branch]);
-			liveContextExtension(resumed.pi, { editingMode: "clm" });
-			await emit(resumed, "session_start", { reason: "resume" });
-			try { assert.deepEqual((await emit(resumed, "context", { messages: [source] }))[0].messages, [source]); }
-			finally { await emit(resumed, "session_shutdown", {}); }
+			// Commit a mirror edit (rev 1) -> Original obligation is now frozen at head.
+			const mirror1 = await readFile(mirrorPath, "utf8");
+			await writeFile(mirrorPath, mirror1.replace("Source task", "Edited task"), "utf8");
+			await emit(harness, "turn_end", {});
+			await emit(harness, "context", { messages: [source] }); // consume accepted-edit notice
+			const atRev1 = (await emit(harness, "context", { messages: [source] }))[0].messages as LiveContextMessage[];
+			assert.equal(atRev1[0]!.customType, "live-context-continuity");
+			assert.match(String(atRev1[0]!.content), /Original obligation/);
+			const frozenWire = responsesInput(atRev1);
 
-			harness.branch.splice(0, harness.branch.length, ...originalBranch);
-			await emit(harness, "session_tree", {});
-			const restored = (await emit(harness, "context", { messages: [source] }))[0].messages;
-			assert.equal(restored[0].customType, "live-context-continuity");
-			assert.match(restored[0].content, /Original obligation/);
-			assert.doesNotMatch(restored[0].content, /Updated obligation/);
-			harness.branch.splice(1);
-			await emit(harness, "session_tree", {});
-			const early = (await emit(harness, "context", { messages: [source] }))[0].messages;
-			assert.equal(early.some((m: LiveContextMessage) => m.customType === "live-context-continuity"), false);
+			// Post-boundary create & resolve must NOT mutate the frozen leading header (preserves cached prefix).
+			await annotate.execute("create-post", {
+				action: "create", source: "m1", title: "Post-boundary obligation", reason: "Added later",
+				futureAction: "Wait for next edit", retention: "continuity",
+			}, undefined, undefined, harness.ctx);
+			const resolveRes = await annotate.execute("resolve", {
+				action: "resolve", id: created.details.annotation.id, resolution: "Done",
+			}, undefined, undefined, harness.ctx);
+			assert.match(resolveRes.content[0].text, /authoritative/);
+			const stillFrozen = (await emit(harness, "context", { messages: [source] }))[0].messages as LiveContextMessage[];
+			assert.deepEqual(responsesInput(stillFrozen), frozenWire, "post-boundary annotate/resolve keeps leading prefix byte-identical");
+
+			// Next mirror edit (rev 2) merges the post-boundary changes cleanly.
+			const mirror2 = await readFile(mirrorPath, "utf8");
+			await writeFile(mirrorPath, mirror2.replace("Edited task", "Edited task v2"), "utf8");
+			await emit(harness, "turn_end", {});
+			await emit(harness, "context", { messages: [source] }); // consume accepted-edit notice
+			const atRev2 = (await emit(harness, "context", { messages: [source] }))[0].messages as LiveContextMessage[];
+			assert.match(String(atRev2[0]!.content), /Post-boundary obligation/);
+			assert.doesNotMatch(String(atRev2[0]!.content), /Original obligation/);
+
+			// /clm reset with no native compaction clears the frozen boundary (must not resurrect rev 2).
+			await harness.commands.get("clm").handler("reset", harness.ctx);
+			await emit(harness, "context", { messages: [source] }); // consume reset notice
+			const afterReset = (await emit(harness, "context", { messages: [source] }))[0].messages as LiveContextMessage[];
+			assert.equal(
+				afterReset.some((message) => message.customType === "live-context-continuity"),
+				false,
+				"reset with no compaction drops frozen continuity",
+			);
+
+			// Native Pi compaction establishes a new boundary that preserves active pins/continuity even after checkpoint reset.
+			const compactEntry = {
+				type: "compaction",
+				id: "compact-1",
+				parentId: harness.branch.at(-1)?.id ?? null,
+				timestamp: "2026-08-30T01:00:00.000Z",
+				summary: "Compacted summary",
+				firstKeptEntryId: "m1",
+				tokensBefore: 10_000,
+			};
+			harness.branch.push(compactEntry);
+			await emit(harness, "session_compact", {});
+			await emit(harness, "context", { messages: [source] }); // consume compaction notice
+			const atCompaction = (await emit(harness, "context", { messages: [source] }))[0].messages as LiveContextMessage[];
+			assert.equal(atCompaction[0]!.customType, "live-context-continuity");
+			assert.match(String(atCompaction[0]!.content), /Post-boundary obligation/);
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 
@@ -1183,8 +1264,10 @@ describe("pi-clm continuity placement", () => {
 				action: "create", source: "m1", title: "Keep the objective", reason: "Exact wording matters",
 				futureAction: "Complete the objective", retention: "pin",
 			}, undefined, undefined, harness.ctx);
+			// Before the mirror edit commits, the pin does not shift index 0 of the raw conversation.
 			const before = (await emit(harness, "context", { messages: raw }))[0].messages;
-			assert.match(before[0].content, /already present in the projected conversation/);
+			assert.equal(before.length, raw.length);
+			assert.equal(before[0], raw[0]);
 			const mirror = await readFile(path, "utf8");
 			assert.doesNotMatch(mirror, /LIVE CONTEXT CONTINUITY|live-context-continuity/);
 			await writeFile(path, mirror.replace("Solve the task", "Revised objective"));
@@ -1201,7 +1284,6 @@ describe("pi-clm continuity placement", () => {
 			assert.equal(edited.length, 3);
 			assert.match(edited[0].content, /<live-context-pinned-source>[\s\S]*Solve the task/);
 			assert.equal(edited[1].content, "Revised objective");
-			assert.notEqual(edited[0].content, before[0].content, "pin source-presence change invalidates once");
 			const answer: LiveContextMessage = {
 				role: "assistant", api: continuityModel.api, provider: continuityModel.provider, model: continuityModel.id,
 				content: [{ type: "text", text: "Ready", textSignature: "msg_ready" }], stopReason: "stop", timestamp: 3,
@@ -1219,6 +1301,60 @@ describe("pi-clm continuity placement", () => {
 				assert.match(resumed.notifications.at(-1)!, /current input \(3 messages\):\n#1 custom/);
 				assert.deepEqual(responsesInput((await emit(resumed, "context", { messages: raw }))[0].messages), responsesInput(edited));
 			} finally { await emit(resumed, "session_shutdown", {}); }
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
+	test("CLM: off-context pin returns exact source exempt from observationCap, and rejects excluded bash", async () => {
+		const longExact = `EXACT_SPEC_START ${"detail ".repeat(120)} EXACT_SPEC_END`;
+		const m1: LiveContextMessage = { role: "user", content: longExact, timestamp: 1 };
+		const m2: LiveContextMessage = { role: "user", content: "Later message", timestamp: 2 };
+		const excluded: LiveContextMessage = { role: "bashExecution", command: "secret", output: "top-secret", excludeFromContext: true, timestamp: 3 };
+		const cp = createProjectionCheckpoint({
+			revision: 1,
+			sourceMessages: [m1],
+			projectedMessages: [{ role: "custom", customType: "live-context-projection", content: "Compacted", timestamp: 1 }],
+			beforeEstimate: 300,
+			afterEstimate: 10,
+			estimateUnit: "tokens",
+		});
+		const harness = createHarness([
+			{ type: "message", id: "m1", parentId: null, message: m1 },
+			{ type: "custom", id: "st-1", parentId: "m1", customType: LIVE_CONTEXT_STATE, data: { version: 1, enabled: true, revision: 1, checkpoint: cp } },
+			{ type: "message", id: "m2", parentId: "st-1", message: m2 },
+			{ type: "message", id: "m3", parentId: "m2", message: excluded },
+		]);
+		liveContextExtension(harness.pi, { editingMode: "clm", observationCap: { maxCharacters: 250 } });
+		await emit(harness, "session_start", { reason: "startup" });
+		try {
+			await emit(harness, "context", { messages: [m1, m2] });
+			const annotate = harness.tools.get("live_context_annotate");
+			// Excluded bash cannot be annotated or re-admitted.
+			await assert.rejects(
+				annotate.execute("bad-pin", {
+					action: "create", source: "m3", title: "Leak bash", reason: "test", futureAction: "none", retention: "pin",
+				}, undefined, undefined, harness.ctx),
+				/Excluded bash executions cannot be annotated/,
+			);
+			// Pinning an already-compacted entry delivers its exact text in the tool result.
+			const pinned = await annotate.execute("off-pin", {
+				action: "create", source: "m1", title: "Exact spec", reason: "Need verbatim text",
+				futureAction: "Verify spec", retention: "pin",
+			}, undefined, undefined, harness.ctx);
+			assert.match(pinned.content[0].text, /<live-context-pinned-source>[\s\S]*EXACT_SPEC_START[\s\S]*EXACT_SPEC_END/);
+			assert.equal(pinned.details.pinnedSourceIncluded, true);
+			// observationCap must NOT truncate this bounded pin payload when sent back in suffix.
+			const toolResultMsg: LiveContextMessage = {
+				role: "toolResult",
+				toolCallId: "off-pin",
+				toolName: "live_context_annotate",
+				content: pinned.content,
+				details: pinned.details,
+				isError: false,
+				timestamp: 4,
+			};
+			const next = (await emit(harness, "context", { messages: [m1, m2, toolResultMsg] }))[0].messages as LiveContextMessage[];
+			const delivered = next.find((msg) => msg.role === "toolResult" && msg.toolCallId === "off-pin");
+			assert.equal(delivered, toolResultMsg, "pinned source tool result bypasses observationCap truncation");
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 });
@@ -2826,6 +2962,45 @@ async function runTwoPhaseContext(
 	return (phase2?.messages ?? [sys0, ...afterLater]) as LiveContextMessage[];
 }
 
+function annotationEntry(opts: {
+	id: string;
+	parentId: string | null;
+	annotId: string;
+	entryId: string;
+	source?: LiveContextMessage;
+	contentHash?: string;
+	role?: string;
+	title: string;
+	retention: "pin" | "continuity";
+	createdAt?: string;
+	revision?: number;
+}) {
+	const createdAt = opts.createdAt ?? "2026-08-30T00:10:00.000Z";
+	return {
+		type: "custom",
+		id: opts.id,
+		parentId: opts.parentId,
+		timestamp: createdAt,
+		customType: LIVE_CONTEXT_ANNOTATION,
+		data: {
+			version: 1,
+			id: opts.annotId,
+			source: {
+				sessionId: "extension-test-session",
+				entryId: opts.entryId,
+				revision: opts.revision ?? 0,
+				contentHash: opts.contentHash ?? sourceContentHash(opts.source!),
+				role: opts.role ?? opts.source?.role ?? "user",
+			},
+			title: opts.title,
+			reason: "test",
+			futureAction: "keep",
+			retention: opts.retention,
+			createdAt,
+		},
+	};
+}
+
 function createRebaseFixture(at: (seconds: number) => number) {
 	const u0: LiveContextMessage = { role: "user", content: "start", timestamp: at(1) };
 	const a0: LiveContextMessage = { role: "assistant", content: [{ type: "text", text: "old" }], stopReason: "stop", timestamp: at(2) };
@@ -3138,13 +3313,19 @@ describe("context_with_system cache preservation", { skip: !HAS_CONTEXT_WITH_SYS
 		const sys0: LiveContextMessage = { role: "system", content: "", sections: { preamble: "base" }, toolsAdded: [{ name: "read", description: "r", parameters: {} }], timestamp: at(0) };
 		const sysSuffix: LiveContextMessage = { role: "system", content: "", toolsAdded: [{ name: "mcp_suffix", description: "s", parameters: {} }], timestamp: at(400) };
 		const uAfter: LiveContextMessage = { role: "user", content: "continue", timestamp: at(500) };
+		const postBoundaryAnnot = annotationEntry({
+			id: "annot-after-edit", parentId: "st-1", annotId: "lc-000000000099", entryId: "m-post",
+			source: uAfter, title: "Post-edit annotation", retention: "continuity",
+			createdAt: new Date(at(300)).toISOString(), revision: 1,
+		});
 		const fullWithSuffix: LiveContextMessage[] = [sys0, u0, a0, failure, u1, editCall, editRes, sysSuffix, uAfter];
 
-		await withClmSession({ branch: [stateEntry], reason: "resume" }, async (harness) => {
+		await withClmSession({ branch: [stateEntry, postBoundaryAnnot], reason: "resume" }, async (harness) => {
 			const turn1 = await contextMessages(harness, fullWithSuffix, "context_with_system");
 			const head1 = turn1[0]!;
 			assert.deepEqual((head1.toolsAdded as Array<{ name: string }>).map((t) => t.name), ["read"]);
 			assert.ok(turn1.includes(sysSuffix), "recovery turn keeps suffix system delta in suffix");
+			assert.doesNotMatch(JSON.stringify(turn1), /Post-edit annotation/, "rebase recovery must NOT absorb post-boundary annotations");
 
 			const rebasedState = harness.branch.filter((entry) => entry.customType === LIVE_CONTEXT_STATE).at(-1).data;
 			assert.equal(rebasedState.checkpoint.originRevision, 1);
@@ -3168,6 +3349,131 @@ describe("context_with_system cache preservation", { skip: !HAS_CONTEXT_WITH_SYS
 				assert.deepEqual(turn3[0], head1, "second resume keeps the exact same headSystem and cut point");
 				assert.ok(turn3.includes(sysSuffix));
 			});
+		});
+	});
+});
+
+describe("CLM continuity boundary and pin visibility", () => {
+	test("off-context pin kept in toolResult after an edit is not duplicated in the frozen header", async () => {
+		const m1: LiveContextMessage = { role: "user", content: "OFF_CONTEXT_EXACT_SOURCE", timestamp: 1 };
+		const u2: LiveContextMessage = { role: "user", content: "next turn", timestamp: 2 };
+		await withClmSession({
+			branch: [
+				{ type: "message", id: "m1", parentId: null, message: m1 },
+				{ type: "message", id: "u2", parentId: "m1", message: u2 },
+			],
+		}, async (harness) => {
+			const mirrorPath = await mirrorPathOf(harness);
+			await contextMessages(harness, [u2]);
+			const offPin = await harness.tools.get("live_context_annotate").execute("p-off", {
+				action: "create", source: "m1", title: "Off-context exact pin", reason: "need exact", futureAction: "keep", retention: "pin",
+			}, undefined, undefined, harness.ctx);
+			assert.equal(offPin.details.pinnedSourceIncluded, true);
+			const pinCall: LiveContextMessage = {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "p-off", name: "live_context_annotate", arguments: { action: "create", source: "m1" } }],
+				stopReason: "toolUse",
+				timestamp: 2.5,
+			};
+			const pinToolRes: LiveContextMessage = {
+				role: "toolResult", toolCallId: "p-off", toolName: "live_context_annotate",
+				content: offPin.content, details: offPin.details, isError: false, timestamp: 3,
+			};
+			await contextMessages(harness, [u2, pinCall, pinToolRes]);
+			const mirror = await readFile(mirrorPath, "utf8");
+			await writeFile(mirrorPath, mirror.replace("next turn", "edited next turn"), "utf8");
+			await emit(harness, "turn_end", {});
+
+			const turn3 = await contextMessages(harness, [u2, pinCall, pinToolRes, { role: "user", content: "turn 3", timestamp: 4 }]);
+			const frozenHeader = String(turn3[0]!.content);
+			assert.doesNotMatch(frozenHeader, /OFF_CONTEXT_EXACT_SOURCE/, "frozen header must not duplicate pin already inline in kept toolResult");
+			assert.match(frozenHeader, /already present in the projected conversation/);
+			assert.equal(JSON.stringify(turn3).match(/OFF_CONTEXT_EXACT_SOURCE/g)?.length, 1, "exact source appears once, not twice");
+		});
+	});
+
+	test("compaction boundary freezes only pre-compaction annotations and checks pin visibility against compaction messages", async () => {
+		const m1: LiveContextMessage = { role: "user", content: "COMPACTED_AWAY_EXACT", timestamp: 1 };
+		const m2: LiveContextMessage = { role: "user", content: "KEPT_AFTER_COMPACT", timestamp: 2 };
+		const summaryMsg: LiveContextMessage = { role: "compactionSummary", summary: "Summary of earlier turns", tokensBefore: 10_000, timestamp: 100 };
+		const branch = [
+			{ type: "message", id: "m1", parentId: null, message: m1 },
+			{ type: "message", id: "m2", parentId: "m1", message: m2 },
+			annotationEntry({ id: "annot-gone", parentId: "m2", annotId: "lc-000000000010", entryId: "m1", source: m1, title: "Pin compacted source", retention: "pin", createdAt: "2026-08-30T00:10:00.000Z" }),
+			annotationEntry({ id: "annot-kept", parentId: "annot-gone", annotId: "lc-000000000011", entryId: "m2", source: m2, title: "Pin kept source", retention: "pin", createdAt: "2026-08-30T00:11:00.000Z" }),
+			{ type: "compaction", id: "compact-1", parentId: "annot-kept", timestamp: "2026-08-30T01:00:00.000Z", summary: "Summary of earlier turns", firstKeptEntryId: "m2", tokensBefore: 10_000 },
+			annotationEntry({ id: "annot-post", parentId: "compact-1", annotId: "lc-000000000012", entryId: "m2", source: m2, title: "Post-compaction obligation", retention: "continuity", createdAt: "2026-08-30T02:00:00.000Z" }),
+		];
+
+		await withClmSession({ branch, reason: "resume" }, async (harness) => {
+			const annotate = harness.tools.get("live_context_annotate");
+			const out = await contextMessages(harness, [summaryMsg, m2]);
+			const header = String(out[0]!.content);
+			assert.match(header, /<live-context-pinned-source>[\s\S]*COMPACTED_AWAY_EXACT/, "compacted-away pin embeds verbatim source");
+			assert.match(header, /Pin kept source[\s\S]*already present in the projected conversation/, "kept pin avoids duplicating verbatim source");
+			assert.doesNotMatch(header, /Post-compaction obligation/, "post-compaction annotation stays out of frozen header");
+
+			// Pinning a currently visible entry must NOT duplicate verbatim text in tool result.
+			const visiblePin = await annotate.execute("vis-pin", {
+				action: "create", source: "m2", title: "Visible pin", reason: "check", futureAction: "none", retention: "pin",
+			}, undefined, undefined, harness.ctx);
+			assert.doesNotMatch(visiblePin.content[0].text, /<live-context-pinned-source>/);
+			assert.equal(visiblePin.details.pinnedSourceIncluded, undefined);
+
+			// Native context_edit removing m2 restores m2 via trailing notice without mutating the frozen header.
+			const afterEdit = await contextMessages(harness, [summaryMsg]);
+			assert.equal(afterEdit[0]!.content, header);
+			assert.match(String(afterEdit.find((m) => m.customType === "live-context-notice")?.content ?? ""), /<live-context-pinned-source>[\s\S]*KEPT_AFTER_COMPACT/);
+
+			// Resolving only the pre-compaction pin still restores m2 while the post-compaction pin is active.
+			await annotate.execute("res-kept", { action: "resolve", id: "lc-000000000011" }, undefined, undefined, harness.ctx);
+			const afterFirstResolve = await contextMessages(harness, [summaryMsg]);
+			assert.equal(afterFirstResolve[0]!.content, header);
+			assert.match(String(afterFirstResolve.find((m) => m.customType === "live-context-notice")?.content ?? ""), /<live-context-pinned-source>[\s\S]*KEPT_AFTER_COMPACT/);
+
+			// Once both pins on m2 are resolved, m2 is no longer restored.
+			await annotate.execute("res-vis", { action: "resolve", id: visiblePin.details.annotation.id }, undefined, undefined, harness.ctx);
+			const afterAllResolved = await contextMessages(harness, [summaryMsg]);
+			assert.equal(afterAllResolved[0]!.content, header);
+			assert.equal(afterAllResolved.some((m) => m.customType === "live-context-notice" && String(m.content).includes("KEPT_AFTER_COMPACT")), false);
+
+			// Offline pin whose toolResult body is later shortened while keeping details.pinnedSourceIncluded must restore.
+			const offlinePin = await annotate.execute("off-pin", {
+				action: "create", source: "m2", title: "Offline pin after removal", reason: "need exact", futureAction: "keep", retention: "pin",
+			}, undefined, undefined, harness.ctx);
+			assert.equal(offlinePin.details.pinnedSourceIncluded, true);
+			const intactToolRes: LiveContextMessage = {
+				role: "toolResult", toolCallId: "off-pin", toolName: "live_context_annotate",
+				content: offlinePin.content, details: offlinePin.details, isError: false, timestamp: 150,
+			};
+			const withIntact = await contextMessages(harness, [summaryMsg, intactToolRes]);
+			assert.equal(withIntact.some((m) => m.customType === "live-context-notice" && String(m.content).includes("KEPT_AFTER_COMPACT")), false);
+
+			const shortenedToolRes: LiveContextMessage = { ...intactToolRes, content: [{ type: "text", text: "shortened" }] };
+			const withShortened = await contextMessages(harness, [summaryMsg, shortenedToolRes]);
+			assert.match(String(withShortened.find((m) => m.customType === "live-context-notice")?.content ?? ""), /<live-context-pinned-source>[\s\S]*KEPT_AFTER_COMPACT/);
+		});
+	});
+
+	test("legacy annotations pointing at excluded bash entries cannot leak through frozen header or recall", async () => {
+		const excluded: LiveContextMessage = { role: "bashExecution", command: "cat .env", output: "SUPER_SECRET_TOKEN", excludeFromContext: true, timestamp: 1 };
+		const u1: LiveContextMessage = { role: "user", content: "continue", timestamp: 2 };
+		const cp = createProjectionCheckpoint({
+			revision: 1, sourceMessages: [u1], projectedMessages: [u1], beforeEstimate: 10, afterEstimate: 10, estimateUnit: "tokens",
+		});
+		const branch = [
+			{ type: "message", id: "ex-1", parentId: null, message: excluded },
+			annotationEntry({ id: "legacy-pin", parentId: "ex-1", annotId: "lc-000000000077", entryId: "ex-1", source: excluded, title: "Legacy excluded pin", retention: "pin", createdAt: "2026-08-30T00:00:01.000Z" }),
+			{ type: "custom", id: "st-1", parentId: "legacy-pin", customType: LIVE_CONTEXT_STATE, data: { version: 1, enabled: true, revision: 1, checkpoint: cp } },
+		];
+		await withClmSession({ branch, reason: "resume" }, async (harness) => {
+			const out = await contextMessages(harness, [u1]);
+			assert.doesNotMatch(JSON.stringify(out), /SUPER_SECRET_TOKEN|cat \.env/);
+			assert.match(String(out[0]!.content), /Pin unavailable:.*excluded from model context/);
+			await assert.rejects(
+				harness.tools.get("live_context_recall").execute("recall-ex", { id: "lc-000000000077" }, undefined, undefined, harness.ctx),
+				/excluded from model context/,
+			);
 		});
 	});
 });

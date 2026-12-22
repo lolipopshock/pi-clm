@@ -202,9 +202,13 @@ later structured/append contributions did not. Those extensions need their own a
 prompt-section changes; moving only pi-clm cannot repair an earlier forced snapshot.
 
 Continuity-prefix stability (#1) is separate from both prompt composition and checkpoint
-invalidation. In CLM mode the managed continuity message leads the conversation, so an
-unchanged annotation keeps the start of the request stable as turns arrive; a changed
-annotation still changes it. Native-section support does not change that ordering.
+invalidation. In CLM mode the managed continuity message leads the conversation (right after
+the leading system message) and is frozen at the active context-replacement boundary (the
+active CLM checkpoint's original revision, or the newest native Pi compaction when no
+checkpoint is active). Creating or resolving annotations mid-conversation does not prepend
+or rewrite the leading block until the next edit or compaction, keeping the cached prefix
+byte-identical; off-context pins created by entry ID deliver their bounded exact source in
+the tool result. Native-section support does not change that ordering.
 
 Pi's live conversation and the history it rebuilds on resume differ in known ways. Pi drops
 a failed response from the live conversation when it retries it, also when a new prompt

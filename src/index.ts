@@ -23,7 +23,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { applyContextDocument, canonicalMessage, renderContextDocument } from "./context-document.ts";
+import { applyContextDocument, canonicalMessage, renderContextDocument, renderMessage } from "./context-document.ts";
 import {
 	CONTINUITY_SIZE_WARNING_TOKENS,
 	DEFAULT_RECALL_TOKENS,
@@ -38,6 +38,7 @@ import {
 	findSourceEntry,
 	formatContinuityMessage,
 	formatRecall,
+	hasInlinePinnedSource,
 	messageFromSessionEntry,
 	reconstructLiveContextAnnotations,
 	resolveAnnotation,
@@ -71,7 +72,7 @@ import {
 } from "./system-context.ts";
 import { classifyMirrorToolCall } from "./mirror-guard.ts";
 import { capObservations, resolveObservationCap, type ObservationCapPolicy } from "./observation.ts";
-import { PressureTracker, selectContextVisibleMessages } from "./policy.ts";
+import { isExcludedBashMessage, PressureTracker, selectContextVisibleMessages } from "./policy.ts";
 import {
 	compositionWarningText,
 	contextMode,
@@ -1086,7 +1087,142 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 		);
 	}
 
+	/**
+	 * In CLM mode, managed continuity is frozen at the active context-replacement boundary
+	 * (the active checkpoint revision, or the newest native compaction when no checkpoint is
+	 * active) so creating/resolving annotations mid-conversation never shifts the cached prefix.
+	 */
+	function resolveClmContinuityBoundary(ctx: ExtensionContext): {
+		annotations: LiveContextAnnotation[];
+		boundaryMessages: LiveContextMessage[];
+		timestamp: number;
+	} | undefined {
+		if (!state.enabled || annotations.length === 0) return undefined;
+		const branch = ctx.sessionManager.getBranch() as ContinuitySessionEntryLike[];
+		if (state.checkpoint) {
+			const findStateIndex = (targetRevision: number): number => {
+				for (let index = branch.length - 1; index >= 0; index--) {
+					const entry = branch[index];
+					if (entry?.type !== "custom" || entry.customType !== LIVE_CONTEXT_STATE) continue;
+					const data = entry.data as { revision?: unknown; checkpoint?: unknown } | undefined;
+					if (data && data.revision === targetRevision && data.checkpoint) return index;
+				}
+				return -1;
+			};
+			const origin = state.checkpoint.originRevision;
+			const boundaryIndex = origin !== undefined
+				? (() => {
+					const byOrigin = findStateIndex(origin);
+					return byOrigin >= 0 ? byOrigin : findStateIndex(state.revision);
+				})()
+				: findStateIndex(state.revision);
+			if (boundaryIndex >= 0) {
+				const entry = branch[boundaryIndex]!;
+				const parsed = Date.parse(state.checkpoint.createdAt);
+				const entryTs = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+				return {
+					annotations: reconstructLiveContextAnnotations(branch.slice(0, boundaryIndex + 1)),
+					boundaryMessages: capObservations(
+						selectContextVisibleMessages(state.checkpoint.projectedMessages),
+						observationCap,
+					),
+					timestamp: Number.isFinite(parsed) ? parsed : Number.isFinite(entryTs) ? entryTs : 0,
+				};
+			}
+		}
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry?.type !== "compaction") continue;
+			const rawAtCompaction = typeof entry.id === "string"
+				? asLiveMessages(
+					buildSessionContext(ctx.sessionManager.getEntries(), entry.id).messages,
+				).filter((message) => message.role !== "system")
+				: [];
+			const fallbackSummary = rawAtCompaction.length === 0 ? messageFromSessionEntry(entry) : undefined;
+			const boundarySource = rawAtCompaction.length > 0 ? rawAtCompaction : fallbackSummary ? [fallbackSummary] : [];
+			const entryTs = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+			return {
+				annotations: reconstructLiveContextAnnotations(branch.slice(0, index + 1)),
+				boundaryMessages: capObservations(selectContextVisibleMessages(boundarySource), observationCap),
+				timestamp: Number.isFinite(entryTs) ? entryTs : 0,
+			};
+		}
+		return undefined;
+	}
+
+	/**
+	 * If any currently active pin (whether created before or after the frozen boundary) lacks
+	 * its verbatim source in `effectiveMessages`, is not already embedded in the frozen leading
+	 * continuity header, and is not already carried by an inline `live_context_annotate` tool
+	 * result, append its exact text as a trailing restoration notice without mutating the frozen
+	 * leading header.
+	 */
+	function missingActivePinNotice(
+		ctx: ExtensionContext,
+		effectiveMessages: readonly LiveContextMessage[],
+	): string | undefined {
+		if (editingMode !== "clm") return undefined;
+		const activePins = activeContinuityAnnotations(annotations).filter((annotation) => annotation.retention === "pin");
+		if (activePins.length === 0) return undefined;
+		const boundary = resolveClmContinuityBoundary(ctx);
+		const boundaryActiveIds = boundary
+			? new Set(activeContinuityAnnotations(boundary.annotations).map((annotation) => annotation.id))
+			: new Set<string>();
+		const boundaryHashes = boundary
+			? new Set(boundary.boundaryMessages.map(sourceContentHash))
+			: new Set<string>();
+		const currentHashes = new Set(effectiveMessages.map(sourceContentHash));
+		const entries = ctx.sessionManager.getEntries() as ContinuitySessionEntryLike[];
+		const sections: string[] = [];
+		for (const annotation of activePins) {
+			if (currentHashes.has(annotation.source.contentHash)) continue;
+			const entry = findEntryById(entries, annotation.source.entryId);
+			try {
+				const source = validateAnnotationSource(annotation, entry);
+				const renderedSource = renderMessage(source);
+				if (hasInlinePinnedSource(effectiveMessages, renderedSource)) continue;
+				const embeddedInFrozenHeader =
+					boundary !== undefined &&
+					boundaryActiveIds.has(annotation.id) &&
+					!boundaryHashes.has(annotation.source.contentHash) &&
+					!hasInlinePinnedSource(boundary.boundaryMessages, renderedSource);
+				if (embeddedInFrozenHeader) continue;
+				sections.push(
+					`- [${annotation.id}] pin: ${annotation.title}`,
+					`  Exact pinned source (${annotation.source.role}):`,
+					"  <live-context-pinned-source>",
+					renderedSource,
+					"  </live-context-pinned-source>",
+				);
+			} catch (error) {
+				sections.push(`- [${annotation.id}] Pin unavailable: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+		if (sections.length === 0) return undefined;
+		return [
+			"[LIVE CONTEXT PIN RESTORATION — pinned source was removed from the active context]",
+			...sections,
+		].join("\n");
+	}
+
 	function continuityMessage(ctx: ExtensionContext, effectiveMessages: LiveContextMessage[]): LiveContextMessage | undefined {
+		if (editingMode === "clm") {
+			const boundary = resolveClmContinuityBoundary(ctx);
+			if (!boundary) return undefined;
+			const content = formatContinuityMessage({
+				annotations: boundary.annotations,
+				entries: ctx.sessionManager.getEntries() as ContinuitySessionEntryLike[],
+				effectiveMessages: boundary.boundaryMessages,
+			});
+			if (!content) return undefined;
+			return {
+				role: "custom",
+				customType: CONTINUITY_MESSAGE_TYPE,
+				content,
+				display: false,
+				timestamp: boundary.timestamp,
+			};
+		}
 		const content = formatContinuityMessage({
 			annotations,
 			entries: ctx.sessionManager.getEntries() as ContinuitySessionEntryLike[],
@@ -1152,8 +1288,11 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				if (existing.resolvedAt) throw new Error(`Annotation ${id} is already resolved.`);
 				const resolved = resolveAnnotation(existing, params.resolution?.replace(/\s+/g, " ").trim());
 				replaceAnnotation(resolved);
+				const resolveText = editingMode === "clm"
+					? `Resolved ${resolved.id}: ${resolved.title}. Treat this resolution as authoritative; any earlier frozen continuity header will drop it at the next context edit or compaction.`
+					: `Resolved ${resolved.id}: ${resolved.title}`;
 				return {
-					content: [{ type: "text", text: `Resolved ${resolved.id}: ${resolved.title}` }],
+					content: [{ type: "text", text: resolveText }],
 					details: { annotation: resolved },
 				};
 			}
@@ -1180,6 +1319,9 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			if (!sourceEntry || typeof sourceEntry.id !== "string" || !sourceMessage) {
 				throw new Error("The selected mirror block does not map to a durable Pi session entry.");
 			}
+			if (isExcludedBashMessage(sourceMessage)) {
+				throw new Error("Excluded bash executions cannot be annotated or re-admitted into context.");
+			}
 			if (retention === "pin") {
 				const sourceTokens = estimateLiveContextTokens([sourceMessage]);
 				if (sourceTokens > MAX_PIN_SOURCE_TOKENS) {
@@ -1188,13 +1330,14 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 					);
 				}
 			}
+			const sourceHash = sourceContentHash(sourceMessage);
 			const annotation = createAnnotation({
 				existingIds: annotations.map((candidate) => candidate.id),
 				source: {
 					sessionId: ctx.sessionManager.getSessionId(),
 					entryId: sourceEntry.id,
 					revision: state.revision,
-					contentHash: sourceContentHash(sourceMessage),
+					contentHash: sourceHash,
 					role: sourceMessage.role,
 				},
 				title,
@@ -1203,12 +1346,21 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 				retention,
 			});
 			replaceAnnotation(annotation);
+			let text = `Created ${annotation.retention} annotation ${annotation.id} for ${annotation.source.role} entry ${annotation.source.entryId}.`;
+			let pinnedSourceIncluded = false;
+			if (editingMode === "clm" && retention === "pin") {
+				const visibleMessages = currentContextView?.effectiveMessages
+					?? turnBaseline?.effectiveMessages
+					?? contextSnapshot(ctx).effectiveMessages;
+				const alreadyVisible = visibleMessages.some((message) => sourceContentHash(message) === sourceHash);
+				if (!alreadyVisible) {
+					pinnedSourceIncluded = true;
+					text += `\nExact pinned source (${annotation.source.role}):\n<live-context-pinned-source>\n${renderMessage(sourceMessage)}\n</live-context-pinned-source>`;
+				}
+			}
 			return {
-				content: [{
-					type: "text",
-					text: `Created ${annotation.retention} annotation ${annotation.id} for ${annotation.source.role} entry ${annotation.source.entryId}.`,
-				}],
-				details: { annotation },
+				content: [{ type: "text", text }],
+				details: { annotation, ...(pinnedSourceIncluded ? { pinnedSourceIncluded: true } : {}) },
 			};
 		},
 	});
@@ -1669,15 +1821,16 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			turnBaseline = undefined;
 			const managedContinuity = continuityMessage(ctx, rawMessages);
 			const sizeNotice = continuitySizeNotice(managedContinuity);
-			const noticeMessages: LiveContextMessage[] = sizeNotice
-				? [{
+			const pinRestoreNotice = missingActivePinNotice(ctx, rawMessages);
+			const noticeMessages: LiveContextMessage[] = [sizeNotice, pinRestoreNotice]
+				.filter((notice): notice is string => Boolean(notice))
+				.map((content) => ({
 					role: "custom",
 					customType: NOTICE_TYPE,
-					content: sizeNotice,
+					content,
 					display: false,
 					timestamp: Date.now(),
-				}]
-				: [];
+				}));
 			if (withSystem) {
 				const woven = weaveNoStoreWithSystem(baseFullMessages, managedContinuity, editingMode, noticeMessages);
 				if (!woven) return undefined;
@@ -1805,12 +1958,15 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 
 		const outcomeNotice = pendingNotice;
 		const sizeNotice = continuitySizeNotice(managedContinuity);
+		const pinRestoreNotice = missingActivePinNotice(ctx, effectiveMessages);
+		const knownNotices = [outcomeNotice, sizeNotice, pinRestoreNotice].filter((n): n is string => Boolean(n));
 		const notices = [
 			outcomeNotice,
 			editingMode === "clm"
-				? budgetNotice(ctx, rawMessages, modelEffectiveMessages, [outcomeNotice, sizeNotice].filter((n): n is string => Boolean(n)))
+				? budgetNotice(ctx, rawMessages, modelEffectiveMessages, knownNotices)
 				: pressureNotice(ctx),
 			sizeNotice,
+			pinRestoreNotice,
 		]
 			.filter((notice): notice is string => Boolean(notice));
 		pendingNotice = undefined;
