@@ -1865,7 +1865,9 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			return editingMode === "clm" ? capObservations(visible, observationCap) : visible;
 		};
 		const raw = selectContextVisibleMessages(live);
-		const view = viewOf([...placed.messages, ...placed.suffix]);
+		// `placed.messages` already contains `placed.suffix` after the edited prefix.
+		const placedPrefix = placed.messages.slice(0, placed.messages.length - placed.suffix.length);
+		const view = viewOf(placed.messages);
 		if (!state.checkpoint && sameMessageSequence(raw, view)) return undefined;
 
 		// The cut: Pi's keep-recent rule, searched only among the entries after the edit's source,
@@ -1902,7 +1904,7 @@ export default function liveContextExtension(pi: ExtensionAPI, options: LiveCont
 			? placed.suffix.findIndex((message) => message === keptMessage || (message.role === keptMessage.role && message.timestamp === keptMessage.timestamp))
 			: -1;
 		if (firstKept && keptInSuffix < 0) return rawFallback("the cut was not found in pi-clm's view");
-		const toSummarize = viewOf([...placed.messages, ...(keptInSuffix >= 0 ? placed.suffix.slice(0, keptInSuffix) : placed.suffix)]);
+		const toSummarize = viewOf([...placedPrefix, ...(keptInSuffix >= 0 ? placed.suffix.slice(0, keptInSuffix) : placed.suffix)]);
 		if (toSummarize.length === 0) return undefined;
 
 		const viewPreparation = {
