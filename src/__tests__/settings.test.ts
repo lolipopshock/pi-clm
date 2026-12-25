@@ -49,6 +49,18 @@ describe("CLM settings", () => {
 		assert.deepEqual(sanitizeOverrides({ budgetPercent: 100.5 }), { overrides: {}, ignored: ["budgetPercent"] });
 	});
 
+	test("reminders: an explicit % suffix is always a percentage, even 1%", () => {
+		const descriptor = settingDescriptor("reminders")!;
+		assert.deepEqual(descriptor.parse("1%", ""), { reminders: [0.01] });
+		assert.deepEqual(descriptor.parse("0.5%", ""), { reminders: [0.005] });
+		assert.deepEqual(descriptor.parse("50/75/90%", ""), { reminders: [0.5, 0.75, 0.9] });
+		assert.deepEqual(descriptor.parse("50/75/90", ""), { reminders: [0.5, 0.75, 0.9] });
+		assert.deepEqual(descriptor.parse("0.01", ""), { reminders: [0.01] });
+		assert.deepEqual(descriptor.parse("off", ""), { reminders: [] });
+		assert.throws(() => descriptor.parse("100%", ""), /between 0 and 100/);
+		assert.throws(() => descriptor.parse("0%", ""), /between 0 and 100/);
+	});
+
 	test("budget parses tokens, percentages, and unsetting; one kind clears the other", () => {
 		const descriptor = settingDescriptor("budget")!;
 		const base = defaultClmSettings({});

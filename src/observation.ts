@@ -93,11 +93,14 @@ export function capToolResult(message: LiveContextMessage, policy: ObservationCa
 	};
 }
 
-const cappedCache = new WeakMap<LiveContextMessage, Map<number, LiveContextMessage>>();
+// Keyed by both knobs that shape the output: the character budget and the head/tail split.
+// Keying by maxCharacters alone returned a stale object when only headFraction changed.
+const cappedCache = new WeakMap<LiveContextMessage, Map<string, LiveContextMessage>>();
 
 /** Cap every tool result in `messages`; unchanged messages are returned as-is. */
 export function capObservations(messages: LiveContextMessage[], policy: ObservationCapPolicy): LiveContextMessage[] {
 	if (policy.maxCharacters === undefined) return messages;
+	const cacheKey = `${policy.maxCharacters}:${policy.headFraction}`;
 	let changed = false;
 	const output = messages.map((message) => {
 		if (message.role !== "toolResult") return message;
@@ -106,10 +109,10 @@ export function capObservations(messages: LiveContextMessage[], policy: Observat
 			perCap = new Map();
 			cappedCache.set(message, perCap);
 		}
-		let capped = perCap.get(policy.maxCharacters!);
+		let capped = perCap.get(cacheKey);
 		if (!capped) {
 			capped = capToolResult(message, policy);
-			perCap.set(policy.maxCharacters!, capped);
+			perCap.set(cacheKey, capped);
 		}
 		if (capped !== message) changed = true;
 		return capped;
