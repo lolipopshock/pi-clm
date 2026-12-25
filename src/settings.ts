@@ -158,11 +158,22 @@ function formatReminders(fractions: readonly number[]): string {
 function parseReminders(text: string): number[] {
 	const value = text.trim().toLowerCase();
 	if (value === "off" || value === "none") return [];
-	const parts = value.replace(/%/g, "").split(/[\s,/]+/).filter(Boolean).map(Number);
-	if (parts.length === 0 || parts.some((part) => !Number.isFinite(part))) {
+	const tokens = value.split(/[\s,/]+/).filter(Boolean);
+	const fractions = tokens.map((token) => {
+		// An explicit `%` suffix always means a percentage, even for values <= 1 (e.g. "1%").
+		if (token.endsWith("%")) {
+			const percent = Number(token.slice(0, -1));
+			if (!Number.isFinite(percent)) throw new Error(`reminders must be percentages like 50/75/90 or "off", got "${text}"`);
+			return percent / 100;
+		}
+		const part = Number(token);
+		if (!Number.isFinite(part)) throw new Error(`reminders must be percentages like 50/75/90 or "off", got "${text}"`);
+		// A bare number > 1 is a percentage; <= 1 is already a fraction.
+		return part > 1 ? part / 100 : part;
+	});
+	if (fractions.length === 0) {
 		throw new Error(`reminders must be percentages like 50/75/90 or "off", got "${text}"`);
 	}
-	const fractions = parts.map((part) => (part > 1 ? part / 100 : part));
 	if (fractions.some((fraction) => fraction <= 0 || fraction >= 1)) throw new Error("reminder percentages must be between 0 and 100");
 	return [...new Set(fractions)].sort((left, right) => left - right);
 }

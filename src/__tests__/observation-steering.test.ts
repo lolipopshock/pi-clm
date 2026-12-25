@@ -52,6 +52,18 @@ describe("observation cap", () => {
 		assert.equal((first[0]!.content as unknown[]).length, 2);
 		assert.equal(capObservations(messages, resolveObservationCap(undefined)), messages);
 	});
+	test("changing the head fraction re-caps cached messages (cache keys on headFraction too)", () => {
+		const tool: LiveContextMessage = { role: "toolResult", toolCallId: "t1", toolName: "read", content: [{ type: "text", text: big(400) }], isError: false, timestamp: 1 };
+		const messages = [tool];
+		const headChars = (m: LiveContextMessage) => (m.content as { text: string }[])[0]!.text.split("\n…[")[0]!.length;
+		const wide = capObservations(messages, resolveObservationCap({ maxCharacters: 1000, headFraction: 0.8 }))[0]!;
+		const even = capObservations(messages, resolveObservationCap({ maxCharacters: 1000, headFraction: 0.5 }))[0]!;
+		assert.notEqual(wide, even, "a different head fraction must produce a different capped object");
+		assert.ok(headChars(wide) > headChars(even), "0.8 keeps a longer head than 0.5");
+		assert.ok(Math.abs(headChars(even) - 500) <= 1, "0.5 head is ~500 chars");
+		// Re-applying the same policy still returns the identical cached object.
+		assert.equal(capObservations(messages, resolveObservationCap({ maxCharacters: 1000, headFraction: 0.5 }))[0], even);
+	});
 });
 
 describe("steering document", () => {
